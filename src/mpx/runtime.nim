@@ -12,9 +12,9 @@
 ## $PREFIX but not $TERMUX_VERSION. A $PREFIX ending in
 ## com.termux/files/usr is true in both.
 
-import std/[os, strutils]
+import std/os
 when not defined(windows):
-  import std/posix
+  import std/[posix, strutils]
 
 proc isTermux*(): bool =
   when defined(android):
