@@ -13,7 +13,7 @@
 # large-paste stress through the client's outbound queue, kill with the
 # whole pty child tree (job object) and file sweep.
 
-import std/[os, osproc, strutils, streams]
+import std/[os, osproc, strutils, streams, monotimes]
 from std/net import parseIpAddress
 from std/winlean import SocketHandle, closesocket, accept, `==`,
   openProcess, closeHandle, waitForSingleObject, SYNCHRONIZE, WAIT_TIMEOUT,
@@ -31,6 +31,8 @@ let Bin = "mpx.exe"
 let EchoHelper = "win_echo.exe"
 # Session program for the command-line quoting round-trip (tests/win_argv.nim).
 let ArgvHelper = "win_argv.exe"
+# Session program for the two-client synchronization test (tests/win_cat.nim).
+let CatHelper = "win_cat.exe"
 
 if not fileExists(Bin):
   stderr.writeLine "test_windows: " & Bin & " not found in " & getCurrentDir()
@@ -64,6 +66,113 @@ proc runMpx(args: seq[string], chunks: seq[string] = @[],
   result.output = p.outputStream.readAll()
   result.exitCode = p.peekExitCode()
   p.close()
+
+proc nowMs(): int64 = getMonoTime().ticks div 1_000_000
+
+type
+  ReaderArg = tuple[stream: Stream, chan: ptr Channel[string]]
+  AttachedClient = ref object
+    ## One attached mpx process with its own stdin pipe and its own
+    ## reader thread feeding a channel, so each client's output stream
+    ## is consumed independently of the other's.
+    p: Process
+    ch: Channel[string]
+    reader: Thread[ReaderArg]
+    output: string
+    closed: bool
+    exitCode: int
+
+proc readLoop(a: ReaderArg) {.thread.} =
+  while true:
+    var buf = newString(4096)
+    let n = a.stream.readData(addr buf[0], buf.len)
+    if n <= 0:
+      break
+    buf.setLen(n)
+    a.chan[].send(buf)
+
+proc startAttached(session: string): AttachedClient =
+  let p = startProcess(Bin, args = @["attach", session],
+                       options = {poStdErrToStdOut})
+  let c = AttachedClient(p: p)
+  c.ch.open()
+  createThread(c.reader, readLoop, (p.outputStream, addr c.ch))
+  c
+
+proc drain(c: AttachedClient) =
+  while true:
+    let (ok, chunk) = c.ch.tryRecv()
+    if not ok:
+      break
+    c.output.add chunk
+
+proc pump(c: AttachedClient, ms: int) =
+  let deadline = nowMs() + int64(ms)
+  while true:
+    c.drain()
+    let left = deadline - nowMs()
+    if left <= 0:
+      break
+    sleep(int(min(left, 10'i64)))
+
+proc waitFor(c: AttachedClient, needle: string, secs: int): bool =
+  let deadline = nowMs() + int64(secs) * 1000
+  while true:
+    c.drain()
+    if needle in c.output:
+      return true
+    if nowMs() >= deadline:
+      return false
+    if not c.p.running:
+      # Let the reader thread deliver whatever the exited client wrote.
+      c.pump(100)
+      return needle in c.output
+    sleep(20)
+
+proc finish(c: AttachedClient) =
+  if c.closed:
+    return
+  c.closed = true
+  joinThread(c.reader)
+  c.drain()
+  c.ch.close()
+  c.exitCode = c.p.peekExitCode()
+  c.p.close()
+
+proc waitExit(c: AttachedClient, secs: int): int =
+  if c.closed:
+    return c.exitCode
+  let deadline = nowMs() + int64(secs) * 1000
+  while c.p.running and nowMs() < deadline:
+    c.pump(30)
+  if c.p.running:
+    c.p.kill()
+    discard c.p.waitForExit(2000)
+  else:
+    discard c.p.waitForExit(1000)
+  c.finish()
+  c.exitCode
+
+proc writeData(c: AttachedClient, s: string): bool =
+  try:
+    c.p.inputStream.write(s)
+    c.p.inputStream.flush()
+    result = true
+  except CatchableError:
+    result = false
+
+proc expectIn(c: AttachedClient, needle: string, secs: int, what: string) =
+  if not c.waitFor(needle, secs):
+    let saw = c.output
+    discard c.waitExit(2)
+    doAssert false, what & " (missing " & repr(needle) & "): " & saw
+
+proc detachBell(c: AttachedClient, secs = 20): int =
+  ## A lone BEL only detaches when it arrives in its own read: wait for
+  ## the previous input to have been consumed, then send the one byte.
+  sleep(500)
+  discard c.writeData("\a")
+  c.waitExit(secs)
 
 const IdOld = "identold"   # dies hard mid-run, port gets re-claimed
 const IdNew = "identnew"   # the younger daemon that takes the freed port
@@ -143,7 +252,7 @@ proc startPidSession(session: string):
 # Sweep leftovers from a previous run; kill of a dead session is
 # expected to die (stale-file cleanup), the exit code is ignored
 for s in [Session, Shell, IdOld, IdNew, "winargs", Paste, ArgvSession,
-          TreeSession, JobSession]:
+          TreeSession, JobSession, "winsync"]:
   discard runMpx(@["kill", s], secs = 15)
 
 # new cmd: daemon spawns detached, client attaches, `echo zkmark`
@@ -481,6 +590,68 @@ block:
   removeDir(getTempDir() / "mpx_tree_test")
   echo "test: taskkill on the daemon reaped child " & $pids.childPid &
     " and grandchild " & $pids.grandPid & " via job close"
+
+# Two clients on one session: one session runs the line-echoing
+# helper, two `mpx attach` processes start back to back with their own
+# stdin pipes and captured stdout, and each client's stream is read on
+# its own (one reader thread per client feeding a channel) with bounded
+# waits. What one client types must come back through the pty and show
+# up in both streams; detaching A with a lone BEL leaves B attached and
+# receiving; killing the session ends B and sweeps the endpoint files.
+block:
+  if not fileExists(CatHelper):
+    stderr.writeLine "test_windows: " & CatHelper & " not found in " &
+      getCurrentDir() & "; compile tests/win_cat.nim to " & CatHelper &
+      " (or run `nimble test`, which builds both)"
+    quit 1
+  const SyncSession = "winsync"
+  let setup = runMpx(@["new", SyncSession, "--",
+                       getCurrentDir() / CatHelper], closeAfterMs = 1500)
+  doAssert setup.exitCode == 0,
+    "line-echo session failed (" & $setup.exitCode & "): " & setup.output
+  doAssert "LINEECHO READY" in setup.output,
+    "session helper never printed its banner: " & setup.output
+  let cliA = startAttached(SyncSession)
+  let cliB = startAttached(SyncSession)
+  try:
+    expectIn(cliA, "LINEECHO READY", 20,
+             "client A snapshot missing the session banner")
+    expectIn(cliB, "LINEECHO READY", 20,
+             "client B snapshot missing the session banner")
+    let markA = "syncfromA01"
+    doAssert cliA.writeData(markA & "\r"), "could not write to client A"
+    expectIn(cliA, markA, 20, "client A did not receive its own line")
+    expectIn(cliB, markA, 20, "client B did not mirror client A's line")
+    let markB = "syncfromB02"
+    doAssert cliB.writeData(markB & "\r"), "could not write to client B"
+    expectIn(cliB, markB, 20, "client B did not receive its own line")
+    expectIn(cliA, markB, 20, "client A did not mirror client B's line")
+    let aCode = cliA.detachBell()
+    doAssert aCode == 0,
+      "client A lone-BEL detach failed (" & $aCode & "): " & cliA.output
+    let afterA = "syncafterA03"
+    doAssert cliB.writeData(afterA & "\r"),
+      "could not write to client B after A detached"
+    expectIn(cliB, afterA, 20,
+             "client B stopped receiving after client A detached")
+    let k = runMpx(@["kill", SyncSession], secs = 20)
+    doAssert k.exitCode == 0, "kill " & SyncSession & " failed: " & k.output
+    let bCode = cliB.waitExit(20)
+    doAssert bCode != 0,
+      "client B must exit nonzero when the session is killed, got " & $bCode &
+      ": " & cliB.output
+    for ext in [".port", ".pid", ".lock", ".err"]:
+      doAssert not fileExists(mpxDir() / (SyncSession & ext)),
+        SyncSession & ext & " survived kill"
+  finally:
+    if not cliA.closed:
+      discard cliA.waitExit(2)
+    if not cliB.closed:
+      discard cliB.waitExit(2)
+    if fileExists(mpxDir() / (SyncSession & ".port")):
+      discard runMpx(@["kill", SyncSession], secs = 15)
+  echo "test: two clients mirrored input, A detached with lone BEL, " &
+    "kill ended B and swept files"
 
 # kill sweeps processes and files
 for s in [Session, Shell, IdNew, "winargs", Paste, ArgvSession]:

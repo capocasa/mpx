@@ -4,6 +4,7 @@
 /win_echo.out
 /win_argv.exe
 /win_argv.out
+/win_cat.exe
 /mpxcli
 build/
 example/example
