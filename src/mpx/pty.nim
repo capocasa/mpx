@@ -7,10 +7,16 @@ else:
 
 proc defaultShell*(): string =
   ## The program to run when the user names no command. POSIX has
-  ## $SHELL; Windows has no such convention, so probe the usual suspects.
+  ## $SHELL; Windows has no such convention, so probe the usual suspects
+  ## and fall back to the shell COMSPEC names when it exists.
   when defined(windows):
     for exe in ["pwsh.exe", "powershell.exe"]:
       let found = findExe(exe)
+      if found.len > 0:
+        return found
+    let comspec = getEnv("COMSPEC")
+    if comspec.len > 0:
+      let found = findExe(comspec)
       if found.len > 0:
         return found
     result = "cmd.exe"

@@ -190,7 +190,7 @@ proc cleanSessionFiles*(sessionName: string) =
   # build delete paths either.
   if not isValidSessionName(sessionName):
     return
-  for ext in [EndpointExt, ".lock", ".pid"]:
+  for ext in [EndpointExt, ".lock", ".pid", ".err"]:
     let p = socketPath(sessionName).changeFileExt(ext)
     if pathPresent(p):
       try:

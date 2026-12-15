@@ -116,7 +116,7 @@ test "mpxDir falls back when the runtime dir is unwritable":
       putEnv("XDG_RUNTIME_DIR", oldRuntime)
     removeFile(blocked)
 
-test "cleanSessionFiles sweeps endpoint, pid and lock":
+test "cleanSessionFiles sweeps endpoint, pid, lock and err":
   let dir = tempTestDir("clean")
   removeDir(dir)
   createDir(dir / "mpx")
@@ -128,11 +128,11 @@ test "cleanSessionFiles sweeps endpoint, pid and lock":
     putEnv("XDG_RUNTIME_DIR", dir)
   let name = "mpxtest_" & $getCurrentProcessId()
   try:
-    for ext in [EndpointExt, ".pid", ".lock"]:
+    for ext in [EndpointExt, ".pid", ".lock", ".err"]:
       writeFile(dir / "mpx" / (name & ext), "")
     check pathPresent(dir / "mpx" / (name & EndpointExt))
     cleanSessionFiles(name)
-    for ext in [EndpointExt, ".pid", ".lock"]:
+    for ext in [EndpointExt, ".pid", ".lock", ".err"]:
       check not pathPresent(dir / "mpx" / (name & ext))
   finally:
     cleanSessionFiles(name)
@@ -607,6 +607,37 @@ when defined(windows):
       "\"h\xc3\xa9llo \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\""
     check quoteArg("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e") ==
       "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"
+
+  test "defaultShell probes shells then falls back to COMSPEC":
+    # The probe order is pwsh.exe, powershell.exe, COMSPEC, cmd.exe. An
+    # empty PATH hides the two powershells, so COMSPEC is what answers.
+    let oldPath = getEnv("PATH")
+    let oldComspec = getEnv("COMSPEC")
+    let cmdExe = findExe("cmd.exe")
+    let dir = tempTestDir("shell")
+    removeDir(dir)
+    createDir(dir)
+    try:
+      putEnv("PATH", "")
+      putEnv("COMSPEC", cmdExe)
+      check defaultShell() == cmdExe
+      # A COMSPEC that does not exist is no help; cmd.exe is the floor.
+      putEnv("COMSPEC", dir / "nosuchshell.exe")
+      check defaultShell() == "cmd.exe"
+      putEnv("COMSPEC", "")
+      check defaultShell() == "cmd.exe"
+      # powershell.exe on PATH still wins over COMSPEC.
+      writeFile(dir / "powershell.exe", "")
+      putEnv("PATH", dir)
+      putEnv("COMSPEC", cmdExe)
+      check defaultShell() == dir / "powershell.exe"
+      # pwsh.exe wins over powershell.exe when both are there.
+      writeFile(dir / "pwsh.exe", "")
+      check defaultShell() == dir / "pwsh.exe"
+    finally:
+      putEnv("PATH", oldPath)
+      putEnv("COMSPEC", oldComspec)
+      removeDir(dir)
 
 test "suspend and resume frames round-trip":
   var buf: seq[byte]

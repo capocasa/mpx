@@ -34,9 +34,28 @@ proc die*(msg: string) =
   stderr.writeLine "mpx: " & msg
   quit(1)
 
+proc errPath(sessionName: string): string =
+  ## Where a daemon that failed to start leaves the reason: its stderr is
+  ## detached (or /dev/null on posix), so `new` has nowhere else to read it.
+  socketPath(sessionName).changeFileExt(".err")
+
+proc takeStartError(sessionName: string): string =
+  ## Consume the daemon's startup error file, if this start left one.
+  let p = errPath(sessionName)
+  if not fileExists(p):
+    return ""
+  try:
+    result = readFile(p).strip()
+  except CatchableError:
+    result = ""
+  try:
+    removeFile(p)
+  except OSError:
+    discard
+
 proc cleanStale(sessionName: string) =
   var stale = false
-  for ext in [EndpointExt, ".lock", ".pid"]:
+  for ext in [EndpointExt, ".lock", ".pid", ".err"]:
     if pathPresent(socketPath(sessionName).changeFileExt(ext)):
       stale = true
       break
@@ -154,11 +173,19 @@ proc main() =
       runDaemon(sessionName, cmd & (if cmdArgs.len > 0: " " & cmdArgs.join(" ") else: ""),
                 cfg, endpoint, newSession(sessionName, cmd, cmdArgs, directCmd))
     except CatchableError:
+      let msg = getCurrentExceptionMsg()
       # Whatever runDaemon managed to claim (lock, port, pid) is
       # garbage now; a name must not stay burned because a daemon died
       # before its cleanup path ran.
       cleanSessionFiles(sessionName)
-      die(getCurrentExceptionMsg())
+      # Then leave the reason for the `new` that spawned us, which has
+      # no other channel: its daemon's stderr goes nowhere. Written
+      # after the sweep because the sweep covers .err too.
+      try:
+        writeFile(errPath(sessionName), msg & "\n")
+      except CatchableError:
+        discard
+      die(msg)
   of "attach":
     try:
       runClient(sessionName, cfg)
@@ -193,6 +220,15 @@ proc main() =
       if directCmd:
         args.add(cmd)
         args.add(cmdArgs)
+      # A leftover from an earlier failed start would be read back as
+      # this daemon's reason; the readiness wait below assumes any .err
+      # it finds belongs to the daemon it just spawned.
+      let staleErr = errPath(sessionName)
+      if fileExists(staleErr):
+        try:
+          removeFile(staleErr)
+        except OSError:
+          discard
       when defined(windows):
         # Same detachment the posix fork path earns with setsid: no
         # console at all, free of any job the spawning terminal put us
@@ -240,10 +276,15 @@ proc main() =
           waitMs = min(waitMs * 2, 50)
         discard closeHandle(pi.hProcess)
         if not ready:
+          # The daemon died on its way up (bad command, bind failure,
+          # ConPTY failure) and its stderr is detached: the message is
+          # in <endpoint>.err, written by its own error path.
+          let detail = takeStartError(sessionName)
           # The claimed name would otherwise be skipped by every future
           # auto-naming pass: resolveSession honors the lock file.
           cleanSessionFiles(sessionName)
-          die("daemon failed to start: " & sessionName)
+          die("daemon failed to start: " & sessionName &
+              (if detail.len > 0: ": " & detail else: ""))
       else:
         let pid = fork()
         if pid == 0:
