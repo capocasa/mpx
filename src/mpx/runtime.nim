@@ -13,6 +13,8 @@
 ## com.termux/files/usr is true in both.
 
 import std/[os, strutils]
+when not defined(windows):
+  import std/posix
 
 proc isTermux*(): bool =
   when defined(android):
@@ -42,6 +44,41 @@ proc runtimeDir*(): string =
       else:
         result = "/tmp"
 
+proc makeWritable(dir: string): bool =
+  try:
+    createDir(dir)
+  except CatchableError:
+    return false
+  when defined(windows):
+    try:
+      let probe = dir / (".probe-" & $getCurrentProcessId())
+      writeFile(probe, "")
+      removeFile(probe)
+      true
+    except CatchableError:
+      false
+  else:
+    access(dir.cstring, W_OK) == 0
+
 proc mpxDir*(): string =
+  ## Prefer the conventional runtime dir, but fall back to a writable temp
+  ## dir: sandboxed terminals and containers often export XDG_RUNTIME_DIR
+  ## that the process cannot actually write, which used to crash every
+  ## command with an unhandled Permission denied before it did any I/O.
+  var candidates = @[runtimeDir()]
+  when defined(windows):
+    candidates.add getTempDir()
+  else:
+    let tmp = getEnv("TMPDIR")
+    if tmp.len > 0:
+      candidates.add tmp
+    candidates.add getTempDir()
+    candidates.add "/tmp"
+  for base in candidates:
+    if base.len == 0:
+      continue
+    let dir = base / "mpx"
+    if makeWritable(dir):
+      return dir
   result = runtimeDir() / "mpx"
   createDir(result)

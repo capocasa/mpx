@@ -10,6 +10,20 @@ test "socketPath":
   check "test.sock" in path
   check path == mpxDir() / "test.sock"
 
+test "mpxDir falls back when XDG_RUNTIME_DIR is unwritable":
+  let blocked = getTempDir() / "mpx_blocked_runtime"
+  removeFile(blocked)
+  writeFile(blocked, "not a directory")
+  let old = getEnv("XDG_RUNTIME_DIR")
+  putEnv("XDG_RUNTIME_DIR", blocked)
+  try:
+    let dir = mpxDir()
+    check dir != blocked / "mpx"
+    check dirExists(dir)
+  finally:
+    putEnv("XDG_RUNTIME_DIR", old)
+    removeFile(blocked)
+
 test "socketPath folds long names under sun_path":
   # macOS sun_path is 92 bytes; a deep TMPDIR plus a long name overflows it
   var sa: Sockaddr_un
