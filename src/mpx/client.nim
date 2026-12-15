@@ -403,44 +403,52 @@ else:
       atRefused      # a daemon answered, and it is not our session
       atUnreachable  # nothing listening there
 
-  proc attachHandshake(fd: SocketHandle, sessionName: string): AttachTry =
+  proc attachHandshake(fd: SocketHandle, sessionName: string,
+                       direct: var bool): AttachTry =
     ## Every client arrives over TCP and must name the session, exactly
     ## like the posix -l path. The reply is read under a receive timeout
     ## so a listener that takes the connection and never answers (a stale
     ## .port pointing at some unrelated TCP service) fails quickly
-    ## instead of hanging the attach.
+    ## instead of hanging the attach. The mkAttached payload says whether
+    ## the session runs a bare command (the posix client uses that byte to
+    ## decide who owns Ctrl-Z), decoded here the same way.
     if not sendMsg(fd, mkAttach,
                    sessionName.toOpenArrayByte(0, sessionName.len-1)):
       return atRefused  # the peer took the connection, then hung up
     setRecvTimeoutMs(fd, 1000)
     try:
-      let (kind, _) = recvMsg(fd)
-      result = if kind == mkAttached: atAttached else: atRefused
+      let (kind, payload) = recvMsg(fd)
+      if kind == mkAttached:
+        direct = payload.len > 0 and payload[0] == 1
+        result = atAttached
+      else:
+        result = atRefused
     except IOError:
       result = atUnreachable  # silent, or gone without an answer
 
-  proc tryEndpoint(ip: IpAddress, port: int,
-                   sessionName: string): tuple[res: AttachTry, fd: SocketHandle] =
+  proc tryEndpoint(ip: IpAddress, port: int, sessionName: string):
+      tuple[res: AttachTry, fd: SocketHandle, direct: bool] =
     ## One candidate endpoint: connect, then the attach exchange. Only an
     ## accepted attach keeps the socket; every other path closes it.
     var fd: SocketHandle
     try:
       fd = connectTcp(ip, port)
     except OSError:
-      return (atUnreachable, SocketHandle(-1))
-    result.res = attachHandshake(fd, sessionName)
+      return (atUnreachable, SocketHandle(-1), false)
+    result.res = attachHandshake(fd, sessionName, result.direct)
     if result.res == atAttached:
       result.fd = fd
     else:
       discard closeSocket(fd)
       result.fd = SocketHandle(-1)
+      result.direct = false
 
   const
     ScanWindow = 64    # the same range the posix client scans
     ScanWaitMs = 1000  # patience for the in-flight connects
 
   proc scanBasePort(ip: IpAddress, basePort: int, sessionName: string):
-      tuple[res: AttachTry, fd: SocketHandle] =
+      tuple[res: AttachTry, fd: SocketHandle, direct: bool] =
     ## Probe the whole base-port window at once. Winsock reports a
     ## refused connect only after two seconds of SYN retries, so the
     ## one-port-at-a-time scan the posix client does would take minutes
@@ -455,7 +463,7 @@ else:
         pending.add startConnectTcp(ip, p)
       except OSError:
         discard
-    result = (atUnreachable, SocketHandle(-1))
+    result = (atUnreachable, SocketHandle(-1), false)
     var refused = false
     # mono ticks are nanoseconds on every platform
     let deadline = (getMonoTime().ticks div 1_000_000) + ScanWaitMs.int64
@@ -473,6 +481,7 @@ else:
         break  # nothing connected in the time left
       var still: seq[SocketHandle]
       var found = SocketHandle(-1)
+      var foundDirect = false
       for fd in pending:
         if found != SocketHandle(-1) or FD_ISSET(fd, wr) == 0:
           still.add fd
@@ -482,9 +491,11 @@ else:
         if getsockopt(fd, SOL_SOCKET, SO_ERROR, addr err, addr errLen) == 0 and
             err == 0:
           setBlocking(fd)  # the connect left it nonblocking
-          let res = attachHandshake(fd, sessionName)
+          var direct = false
+          let res = attachHandshake(fd, sessionName, direct)
           if res == atAttached:
             found = fd
+            foundDirect = direct
             continue
           if res == atRefused:
             refused = true
@@ -492,12 +503,12 @@ else:
       if found != SocketHandle(-1):
         for fd in still:
           discard closeSocket(fd)
-        return (atAttached, found)
+        return (atAttached, found, foundDirect)
       pending = still
     for fd in pending:
       discard closeSocket(fd)
     if refused:
-      result = (atRefused, SocketHandle(-1))
+      result = (atRefused, SocketHandle(-1), false)
 
   proc runClient*(sessionName: string, cfg: Config) =
     # The .port file is the endpoint: there is no unix socket to try
@@ -510,6 +521,7 @@ else:
     # attach with mkAttached.
     var fd = SocketHandle(-1)
     var refused = false  # a daemon answered, and it was not ours
+    var directSession = false  # the session runs a bare command: no shell
     let (host, port) = daemonEndpoint(sessionName)
     if port > 0:
       var endpoints = @[localHost(host)]
@@ -517,17 +529,20 @@ else:
         endpoints.add "127.0.0.1"
       for endpoint in endpoints:
         # daemonEndpoint already parsed the host, so this cannot raise
-        let (res, cfd) = tryEndpoint(parseIpAddress(endpoint), port, sessionName)
+        let (res, cfd, direct) =
+          tryEndpoint(parseIpAddress(endpoint), port, sessionName)
         if res == atAttached:
           fd = cfd
+          directSession = direct
           break
         if res == atRefused:
           refused = true
     if fd == SocketHandle(-1) and cfg.listen.len > 0:
       let (ip, basePort) = parseListen(cfg.listen)
-      let (res, cfd) = scanBasePort(ip, basePort, sessionName)
+      let (res, cfd, direct) = scanBasePort(ip, basePort, sessionName)
       if res == atAttached:
         fd = cfd
+        directSession = direct
       elif res == atRefused:
         refused = true
     if fd == SocketHandle(-1):
@@ -753,6 +768,10 @@ else:
             # not kick the client out of the session. The detach frame
             # queues behind any input already pending, so nothing pasted
             # before it is lost.
+            # Ctrl-Z is deliberately not intercepted here (unlike the posix
+            # client, which sends mkSuspend for a directSession): Windows
+            # has no SIGTSTP/fg parent-shell job control, so the 0x1a byte
+            # goes to the program as ordinary input, like a native console.
             if n == 1 and stdinWatch.bufs[slot][0] == CtrlG:
               queueFrame(mkDetach)
               detached = true

@@ -321,7 +321,10 @@ proc handleClientMsg(session: var Session, i: int,
       # Broadcast resize to all clients so they can adapt
       session.broadcast(mkResize, payload)
   of mkSuspend:
-    # Ctrl-Z in a command session: stop the job the way a tty would
+    # Ctrl-Z in a command session: stop the job the way a tty would.
+    # Windows has no SIGTSTP and Windows clients never send these two
+    # frames: the case arm consumes them as a no-op, so a frame from a
+    # stray client cannot desync the stream.
     when not defined(windows):
       session.pty.suspend()
   of mkResume:

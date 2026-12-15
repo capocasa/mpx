@@ -63,13 +63,17 @@ mpx ls
 # Ctrl-D is NOT a detach key: it is EOF, and it reaches the program so
 # shells, REPLs and pagers behave normally.
 #
-# Ctrl-Z works like any terminal. In a shell session the byte reaches
-# the program: the job suspends and that shell's prompt returns. A
-# session running a command directly (`mpx 3code`) has no shell to drop
-# to, so mpx stands in for the terminal driver: the program gets
-# SIGTSTP, mpx stops with it, and the shell that launched mpx has its
-# prompt back. fg resumes both, and a fresh attach resumes a session
-# left stopped behind a dead client.
+# Ctrl-Z works like any terminal on POSIX. In a shell session the byte
+# reaches the program: the job suspends and that shell's prompt
+# returns. A session running a command directly (`mpx 3code`) has no
+# shell to drop to, so mpx stands in for the terminal driver: the
+# program gets SIGTSTP, mpx stops with it, and the shell that launched
+# mpx has its prompt back. fg resumes both, and a fresh attach resumes a
+# session left stopped behind a dead client.
+#
+# This is POSIX job control and nothing else: Windows has no SIGTSTP
+# and no fg, so there mpx does not intercept Ctrl-Z. The byte passes
+# through to the session program like a native console.
 
 # Kill a session
 mpx kill main
@@ -87,6 +91,12 @@ from `mpx ls`.
 ## Windows
 
 Same commands, same Ctrl-G detach, on Windows 10 1809+ (the ConPTY floor).
+
+Ctrl-Z stop/fg job control is POSIX-only. Windows has no SIGTSTP and no
+parent-shell job control to hand it to, so the client does not intercept
+Ctrl-Z: the 0x1a byte goes to the program as ordinary input, exactly as
+it would in a native console window. Detach with Ctrl-G, or kill the
+session from another terminal.
 
 Under the hood the transport differs: no unix sockets, so each daemon
 listens on TCP and records the address it bound as `host:port` in
