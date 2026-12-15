@@ -38,9 +38,18 @@ jobs:
         run: nim c --hints:off --path:src -d:release -o:mpx.exe src/mpx.nim
 
       - name: Test
-        # Runtime smoke test, not just a compile: new cmd, ConPTY child,
-        # attach roundtrip over loopback TCP, detach, snapshot, ls, kill.
+        # Shared platform-neutral unit tests plus the mpx.exe runtime
+        # smoke test: new cmd, ConPTY child, attach roundtrip over
+        # loopback TCP, detach, snapshot, ls, kill.
         run: nimble test
+
+      - name: Example
+        # End-to-end flows against the real mpx.exe: default shell,
+        # command args, -- separator, lone-BEL and stdin-EOF detach,
+        # snapshot on reattach, ls, kill child tree, stale .port cleanup,
+        # concurrent two clients, remote -l attach scan, no leaks.
+        run: nimble example
+        timeout-minutes: 10
 
       - name: Package
         run: |

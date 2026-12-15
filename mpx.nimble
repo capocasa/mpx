@@ -15,8 +15,15 @@ requires "ttty >= 0.5.2"
 task example, "Run example end-to-end":
   # nimble c, not raw nim: the committed nimble.lock disables nim's pkgs2
   # scan, so only nimble resolves the dependency paths.
-  exec "nimble c --hints:off -o:build/example example/example.nim"
-  exec "./build/example"
+  when defined(windows):
+    # The Windows end-to-end example drives mpx.exe from the working
+    # directory, so build it alongside the example executable.
+    exec "nimble c --hints:off -o:mpx.exe src/mpx.nim"
+    exec "nimble c --hints:off -o:build/example_windows.exe example/example_windows.nim"
+    exec "build\\example_windows.exe"
+  else:
+    exec "nimble c --hints:off -o:build/example example/example.nim"
+    exec "./build/example"
 
 task test, "Run tests":
   when defined(windows):
