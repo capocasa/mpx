@@ -2,6 +2,8 @@
 /mpx.exe
 /win_echo.exe
 /win_echo.out
+/win_argv.exe
+/win_argv.out
 /mpxcli
 build/
 example/example

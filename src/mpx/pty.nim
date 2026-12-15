@@ -192,23 +192,41 @@ else:
                         # the exit out of the read side
 
   proc quoteArg*(s: string): string =
-    # Minimal Windows quoting: an argument with spaces, tabs or quotes
-    # gets wrapped, embedded quotes doubled. Full CRT rules are more
-    # ceremony than the command lines mpx builds ever need.
+    ## Inverse of CommandLineToArgvW/MSVCRT parsing, so an argv element
+    ## survives the single command-line string CreateProcessW takes:
+    ## empty args become "", args with spaces, tabs or quotes are
+    ## wrapped, each backslash run before a quote is doubled (so the
+    ## quote itself arrives as \"), and trailing backslashes are doubled
+    ## so they cannot escape the closing quote. Plain args stay
+    ## unquoted. Win32 argv parsing only: cmd.exe parses its command
+    ## lines by its own rules (caret escapes, metacharacter quoting),
+    ## so a shell snippet is not guaranteed to round-trip through here.
     if s.len == 0:
       return "\"\""
-    var plain = true
+    var needQuote = false
     for c in s:
       if c == ' ' or c == '\t' or c == '"':
-        plain = false
+        needQuote = true
         break
-    if plain:
+    if not needQuote:
       return s
     result = "\""
+    var backslashes = 0
     for c in s:
-      if c == '"':
+      if c == '\\':
+        inc backslashes
+      elif c == '"':
+        for _ in 0 ..< backslashes * 2 + 1:
+          result.add '\\'
         result.add '"'
-      result.add c
+        backslashes = 0
+      else:
+        for _ in 0 ..< backslashes:
+          result.add '\\'
+        result.add c
+        backslashes = 0
+    for _ in 0 ..< backslashes * 2:
+      result.add '\\'
     result.add '"'
 
   proc openPty*(cmd: string, args: openArray[string] = [], width: uint16 = 80, height: uint16 = 24): Pty =

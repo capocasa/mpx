@@ -12,6 +12,7 @@ import mpx/[protocol, session, log, config, cli, runtime]
 import ttty/[terminal, grid]
 when defined(windows):
   from mpx/win import initWinsock
+  import mpx/pty  # quoteArg lives in the Windows branch
 
 when defined(windows):
   # isActive and the session probes use Winsock; WSAStartup must run
@@ -541,6 +542,27 @@ when defined(windows):
       cleanSessionFiles(name)
       putEnv("TEMP", oldTemp)
       removeDir(dir)
+
+  test "quoteArg matches CommandLineToArgvW rules":
+    # Exact outputs of the Win32 argv inverse: each value is the command
+    # line fragment CreateProcessW carries for one argv element, so
+    # CommandLineToArgvW parses it back to the original element.
+    check quoteArg("") == "\"\""  # empty -> ""
+    check quoteArg("plain") == "plain"
+    check quoteArg("a b") == "\"a b\""
+    check quoteArg("a\tb") == "\"a\tb\""
+    check quoteArg("a\"b") == "\"a\\\"b\""  # a"b -> "a\"b"
+    check quoteArg("a\\") == "a\\"
+    check quoteArg("a\\\"b") == "\"a\\\\\\\"b\""  # a\"b -> "a\\\"b"
+    check quoteArg("a\\\\") == "a\\\\"
+    check quoteArg("a b\\") == "\"a b\\\\\""  # trailing \ doubled
+    check quoteArg("a b\\\\") == "\"a b\\\\\\\\\""
+    check quoteArg("a\\b c") == "\"a\\b c\""  # inner \ untouched
+    # h\xc3\xa9llo \u65e5\u672c\u8a9e: unicode with a space, and bare
+    check quoteArg("h\xc3\xa9llo \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e") ==
+      "\"h\xc3\xa9llo \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\""
+    check quoteArg("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e") ==
+      "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"
 
 test "suspend and resume frames round-trip":
   var buf: seq[byte]

@@ -22,10 +22,13 @@ import mpx/[runtime, protocol]
 const Session = "winsmoke"
 const Shell = "winshell"
 const Paste = "winpaste"
+const ArgvSession = "win argv"
 
 let Bin = "mpx.exe"
 # Session program for the large-paste stress test (tests/win_echo.nim).
 let EchoHelper = "win_echo.exe"
+# Session program for the command-line quoting round-trip (tests/win_argv.nim).
+let ArgvHelper = "win_argv.exe"
 
 if not fileExists(Bin):
   stderr.writeLine "test_windows: " & Bin & " not found in " & getCurrentDir()
@@ -65,7 +68,7 @@ const IdNew = "identnew"   # the younger daemon that takes the freed port
 
 # Sweep leftovers from a previous run; kill of a dead session is
 # expected to die (stale-file cleanup), the exit code is ignored
-for s in [Session, Shell, IdOld, IdNew, "winargs", Paste]:
+for s in [Session, Shell, IdOld, IdNew, "winargs", Paste, ArgvSession]:
   discard runMpx(@["kill", s], secs = 15)
 
 # new cmd: daemon spawns detached, client attaches, `echo zkmark`
@@ -299,8 +302,50 @@ block:
   removeFile(resultPath)
   echo "test: large paste (" & $total & " bytes) roundtripped intact"
 
+# Argument quoting across both command lines mpx builds: `mpx new <name>
+# -- <cmd> <args>` passes the args through the daemon re-exec (quoteArg
+# in src/mpx.nim) and then through the ConPTY child command line
+# (openPty). The helper dumps its own argv, as parsed back out of that
+# command line, so the comparison is exact. The session name carries a
+# space too, so it has to survive the daemon re-exec the same way.
+block:
+  if not fileExists(ArgvHelper):
+    stderr.writeLine "test_windows: " & ArgvHelper & " not found in " &
+      getCurrentDir() & "; compile tests/win_argv.nim to " & ArgvHelper &
+      " (or run `nimble test`, which builds both)"
+    quit 1
+  let argvPath = getCurrentDir() / "win_argv.out"
+  putEnv("MPX_ARGV_OUT", argvPath)
+  if fileExists(argvPath):
+    removeFile(argvPath)
+  let trickyArgs = @["a b", "a\"b", "a\\", "a\\\"b", "a\\\\", "",
+                     "tab\there", "trail b\\",
+                     "h\xc3\xa9llo \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"]
+  var argvArgs = @["new", ArgvSession, "--", getCurrentDir() / ArgvHelper]
+  for a in trickyArgs:
+    argvArgs.add a
+  let argvRun = runMpx(argvArgs, chunks = @["\a"], secs = 40)
+  doAssert argvRun.exitCode == 0,
+    "new with quoted args failed (" & $argvRun.exitCode & "): " & argvRun.output
+  doAssert "ARGVDUMP" in argvRun.output,
+    "argv helper never printed through the pty: " & argvRun.output
+  let expectedDump = trickyArgs.join("\n")
+  var dumped = ""
+  for _ in 0 ..< 100:  # up to 10s for the helper to write its dump
+    if fileExists(argvPath):
+      dumped = readFile(argvPath)
+      if dumped == expectedDump:
+        break
+    sleep(100)
+  doAssert dumped == expectedDump,
+    "argv did not round-trip.\nexpected: " & repr(expectedDump) &
+    "\ngot:      " & repr(dumped) & "\nclient output: " & argvRun.output
+  removeFile(argvPath)
+  putEnv("MPX_ARGV_OUT", "")
+  echo "test: command-line quoting round-tripped " & $trickyArgs.len & " args"
+
 # kill sweeps processes and files
-for s in [Session, Shell, IdNew, "winargs", Paste]:
+for s in [Session, Shell, IdNew, "winargs", Paste, ArgvSession]:
   let k = runMpx(@["kill", s], secs = 20)
   doAssert k.exitCode == 0, "kill " & s & " failed: " & k.output
   doAssert not fileExists(mpxDir() / (s & ".port")),

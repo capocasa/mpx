@@ -26,6 +26,7 @@ task test, "Run tests":
     # so build it here instead of relying on a prebuilt copy.
     exec "nimble c --hints:off -o:mpx.exe src/mpx.nim"
     exec "nimble c --hints:off -o:win_echo.exe tests/win_echo.nim"
+    exec "nimble c --hints:off -o:win_argv.exe tests/win_argv.nim"
     exec "nimble c -r --hints:off tests/test_windows.nim"
   else:
     exec "nimble c -r --hints:off tests/test_unit.nim"
