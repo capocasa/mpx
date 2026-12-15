@@ -289,6 +289,97 @@ suite "config":
     expect(ValueError):
       discard parseListen("10.0.0.4:65536")
 
+suite "session name validation":
+  proc rejects(name: string): bool =
+    try:
+      validateSessionName(name)
+      false
+    except ValueError:
+      true
+
+  test "rejects names that escape mpxDir or break endpoint files":
+    for bad in ["", ".", "..", "a/b", "/abs", "../x", "x/../y",
+                "a\\b", "\\abs", "C:\\x", "a\0b", "a\nb", "a\rb",
+                "a\tb", "a\x1fb", "a\x7fb"]:
+      check rejects(bad)
+      check not isValidSessionName(bad)
+
+  test "accepts ordinary names on every platform":
+    for good in ["work", "mpx", "~", "a.b", "a-b_c", "COM1x",
+                 "mixed Case", "100%", "caf\xc3\xa9"]:
+      check not rejects(good)
+      check isValidSessionName(good)
+
+  test "windows-only filename rules apply only on windows":
+    when defined(windows):
+      for bad in ["a<b", "a>b", "a:b", "a\"b", "a|b", "a?b", "a*b",
+                  "trail.", "trail ", "CON", "con", "Con", "CON.txt",
+                  "con.log", "PRN", "aux", "NUL", "NUL.port", "COM1",
+                  "com9", "COM1.txt", "LPT1", "lpt9", "lPt9.log",
+                  "CON .txt"]:
+        check rejects(bad)
+        check not isValidSessionName(bad)
+      for good in ["console", "COM", "COM0", "COM10", "LPT0", "nul_",
+                   "a.b.c", " leading"]:
+        check not rejects(good)
+    else:
+      for allowed in ["a<b", "a:b", "a|b", "a?b", "a*b", "trail.",
+                      "trail ", "CON", "COM1", "NUL.txt", "back\"quote"]:
+        check not rejects(allowed)
+
+  test "length cap is enforced on windows only":
+    let max = repeat("a", MaxSessionNameLen)
+    check not rejects(max)
+    when defined(windows):
+      check rejects(max & "a")
+      check rejects(repeat("a", 300))
+    else:
+      check not rejects(repeat("a", 300))
+
+  test "resolveSession rejects invalid names before touching endpoints":
+    let dir = tempTestDir("invalid")
+    removeDir(dir)
+    createDir(dir / "mpx")
+    when defined(windows):
+      let oldTemp = getEnv("TEMP")
+      putEnv("TEMP", dir)
+    else:
+      let oldRuntime = getEnv("XDG_RUNTIME_DIR")
+      putEnv("XDG_RUNTIME_DIR", dir)
+    try:
+      for bad in ["a/b", "..", ".", "a\\b", "nul\0x"]:
+        expect(ValueError):
+          discard resolveSession(bad)
+      var entries = 0
+      for _ in walkDir(dir / "mpx"):
+        inc entries
+      check entries == 0
+    finally:
+      when defined(windows):
+        putEnv("TEMP", oldTemp)
+      else:
+        putEnv("XDG_RUNTIME_DIR", oldRuntime)
+      removeDir(dir)
+
+  test "defaultName falls back to mpx at a filesystem or drive root":
+    let realCwd = getCurrentDir()
+    let realHome = getEnv("HOME")
+    let realUserProfile = getEnv("USERPROFILE")
+    putEnv("HOME", "/nonexistent_home")
+    when defined(windows):
+      putEnv("USERPROFILE", "/nonexistent_home")
+    let root =
+      when defined(windows): getEnv("SystemDrive", "C:") & "\\"
+      else: "/"
+    try:
+      setCurrentDir(root)
+      check defaultName() == "mpx"
+    finally:
+      setCurrentDir(realCwd)
+      putEnv("HOME", realHome)
+      when defined(windows):
+        putEnv("USERPROFILE", realUserProfile)
+
 suite "resolveSession":
   setup:
     let dir = tempTestDir("sessions")
@@ -389,9 +480,13 @@ suite "logging":
         putEnv("LOCALAPPDATA", oldLocalAppData)
       removeDir(dir)
 
-test "requireSession rejects empty":
+test "requireSession rejects empty and invalid":
   expect(ValueError):
     discard requireSession("")
+  expect(ValueError):
+    discard requireSession("a/b")
+  expect(ValueError):
+    discard requireSession("..")
   check requireSession("x") == "x"
 
 test "isActive false for a missing session":

@@ -12,17 +12,90 @@ when defined(windows):
 else:
   const EndpointExt* = ".sock"
 
+const
+  # Longest session name accepted on Windows. %TEMP%\mpx\<name>.port
+  # must stay well inside MAX_PATH, and a user profile temp path already
+  # spends 40 to 80 characters before the name starts.
+  MaxSessionNameLen* = 64
+
+proc brief(name: string): string =
+  ## Bound how much of a bad name lands in an error message.
+  if name.len <= 40: name else: name[0 ..< 40] & "..."
+
+when defined(windows):
+  proc isReservedDeviceName(name: string): bool =
+    ## Win32 resolves CON, PRN, AUX, NUL, COM1..9 and LPT1..9 to devices
+    ## in any directory, case-insensitively, with or without an
+    ## extension (`con.txt` is still CON), and tolerates spaces before
+    ## the dot.
+    var base = name
+    let dot = base.find('.')
+    if dot >= 0:
+      base = base[0 ..< dot]
+    base = base.strip(leading = false, trailing = true, chars = {' '})
+    let up = base.toUpperAscii()
+    if up in ["CON", "PRN", "AUX", "NUL"]:
+      return true
+    up.len == 4 and (up.startsWith("COM") or up.startsWith("LPT")) and
+      up[3] in {'1' .. '9'}
+
+proc validateSessionName*(name: string) =
+  ## Rejects a session name that would escape mpxDir or make an endpoint
+  ## filename the platform cannot represent. Called before any endpoint
+  ## file is touched, so a bad name never leaves a lock or port file
+  ## behind. Raises ValueError with a user-facing reason.
+  if name.len == 0:
+    raise newException(ValueError, "session name required")
+  for c in name:
+    # Checked first so a control character never reaches stderr raw.
+    if c.ord < 0x20 or c.ord == 0x7f:
+      raise newException(ValueError, "invalid session name (control character)")
+  if name == "." or name == "..":
+    raise newException(ValueError, "invalid session name: " & name)
+  for c in name:
+    if c == '/' or c == '\\':
+      raise newException(ValueError,
+        "invalid session name (path separator): " & brief(name))
+  when defined(windows):
+    for c in name:
+      if c in {'<', '>', ':', '"', '|', '?', '*'}:
+        raise newException(ValueError,
+          "invalid session name (reserved character " & $c & "): " & brief(name))
+    if name[^1] == ' ' or name[^1] == '.':
+      raise newException(ValueError,
+        "invalid session name (ends in space or dot): " & brief(name))
+    if isReservedDeviceName(name):
+      raise newException(ValueError,
+        "invalid session name (reserved device name): " & brief(name))
+    if name.len > MaxSessionNameLen:
+      raise newException(ValueError,
+        "session name too long (max " & $MaxSessionNameLen & " characters): " &
+        brief(name))
+
+proc isValidSessionName*(name: string): bool =
+  try:
+    validateSessionName(name)
+    true
+  except ValueError:
+    false
+
 proc defaultName*(): string =
   ## Sessions started without a name are named after the current directory.
   ## Homedir collapses to `~`. The check is stat-based, not lexical: on
   ## macOS the same directory is reachable via /var and /private/var.
+  ## A cwd with no usable basename (a filesystem or drive root, or a
+  ## Windows-forbidden directory name) falls back to `mpx` instead of
+  ## failing every command run from there.
   let cwd = getCurrentDir()
   try:
     if sameFile(cwd, getHomeDir()):
       return "~"
   except OSError:
     discard  # no home to collapse into
-  lastPathPart(cwd)
+  let base = lastPathPart(cwd)
+  if not isValidSessionName(base):
+    return "mpx"
+  base
 
 when defined(windows):
   proc daemonPort*(sessionName: string): int =
@@ -83,6 +156,10 @@ proc pathPresent*(p: string): bool =
     lstat(p.cstring, st) == 0
 
 proc cleanSessionFiles*(sessionName: string) =
+  # A name that could not have named a real endpoint must not be used to
+  # build delete paths either.
+  if not isValidSessionName(sessionName):
+    return
   for ext in [EndpointExt, ".lock", ".pid"]:
     let p = socketPath(sessionName).changeFileExt(ext)
     if pathPresent(p):
@@ -95,6 +172,7 @@ proc resolveSession*(name: string): string =
   ## Empty name defaults to the directory name, deconflicted with a counter:
   ## mpx, mpx0, mpx1, ...
   if name.len > 0:
+    validateSessionName(name)
     return name
   let base = defaultName()
   let dir = mpxDir()
@@ -109,6 +187,7 @@ proc resolveSession*(name: string): string =
   while true:
     let candidate = if i < 0: base else: base & $i
     inc i
+    validateSessionName(candidate)
     let endpoint = socketPath(candidate)
     if fileExists(endpoint) or fileExists(endpoint.changeFileExt(".lock")):
       if isActive(candidate):
@@ -147,9 +226,10 @@ proc resolveSession*(name: string): string =
     break
 
 proc requireSession*(name: string): string =
-  ## Session name for attach/kill: error out if empty.
+  ## Session name for attach/kill: error out if empty or invalid.
   if name.len == 0:
     raise newException(ValueError, "session name required")
+  validateSessionName(name)
   name
 
 proc oldestSession*(): string =

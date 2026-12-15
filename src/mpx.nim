@@ -119,7 +119,10 @@ proc main() =
       else:
         cmdArgs = if tail.len > 2: tail[2 ..^ 1] else: @[]
         directCmd = rest.len > 1  # `daemon name cmd args...` names a command
-    sessionName = resolveSession(sessionName)
+    try:
+      sessionName = resolveSession(sessionName)
+    except ValueError:
+      die(getCurrentExceptionMsg())
   of "attach", "kill":
     if sessionName.len == 0:
       if mode == "attach":
@@ -128,6 +131,12 @@ proc main() =
           die("attach: no active sessions")
       else:
         die("kill: session name required")
+    # Validation runs before any endpoint lookup or sweep: a bad name
+    # must never build a path outside mpxDir.
+    try:
+      sessionName = requireSession(sessionName)
+    except ValueError:
+      die(getCurrentExceptionMsg())
   of "ls":
     discard
   else:
@@ -203,7 +212,11 @@ proc main() =
           flags = flags and not CREATE_BREAKAWAY_FROM_JOB
           if createProcessW(newWideCString(exe), cmdline,
                             nil, nil, 0, flags, nil, nil, si, pi) == 0:
-            die("CreateProcessW failed for daemon: " & $getLastError())
+            # Neither spawn worked: release the lock resolveSession claimed
+            # so the name is not burned against every future auto-name.
+            let err = getLastError()
+            cleanSessionFiles(sessionName)
+            die("CreateProcessW failed for daemon: " & $err)
         discard closeHandle(pi.hThread)
         # The daemon runs in the foreground forever; wait for its port
         # file, not for the process. A signaled handle catches an early

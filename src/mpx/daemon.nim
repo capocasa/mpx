@@ -4,7 +4,7 @@ when defined(windows):
   import mpx/win
 else:
   import std/[posix, selectors]
-import mpx/[pty, protocol, log, config]
+import mpx/[pty, protocol, log, config, session]
 import ttty/[terminal, grid]
 
 const
@@ -440,6 +440,7 @@ when defined(windows):
     return 0
 
   proc bindEndpoint*(sessionName: string, cfg: Config): Endpoint =
+    validateSessionName(sessionName)
     removeSocket(sessionName)
     let path = socketPath(sessionName)
     # Loopback TCP is the transport on Windows: anonymous pipes do not mix
@@ -581,6 +582,7 @@ when defined(windows):
 else:
 
   proc bindEndpoint*(sessionName: string, cfg: Config): Endpoint =
+    validateSessionName(sessionName)
     removeSocket(sessionName)
     let path = socketPath(sessionName)
     # Record the daemon pid next to the socket: kill targets the exact
