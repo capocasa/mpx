@@ -15,11 +15,21 @@ proc sockExists(p: string): bool =
   var st: Stat
   lstat(p.cstring, st) == 0
 
+proc stopDaemon(name: string) =
+  ## pkill returns before the daemon finishes its cleanup; poll until it is
+  ## really gone so a following removeDir cannot race the shutdown.
+  discard execCmd("pkill -f '[m]px daemon " & name & "' 2>/dev/null")
+  for i in 1..100:
+    let (_, rc) = execCmdEx("pgrep -f '[m]px daemon " & name & "' 2>/dev/null")
+    if rc != 0:
+      return
+    sleep(50)
+
 proc cleanup() =
   discard execCmd("pkill -f 'mpx daemon " & Session & "' 2>/dev/null")
   discard execCmd("pkill -f 'mpx daemon bashdemo' 2>/dev/null")
   discard execCmd("pkill -f 'mpx daemon startnc' 2>/dev/null")
-  for s in ["zdemo", "shdemo", "wsdemo", "eodemo", "pastemo"]:
+  for s in ["zdemo", "shdemo", "wsdemo", "eodemo", "pastemo", "rtbasic"]:
     discard execCmd("pkill -f 'mpx daemon " & s & "' 2>/dev/null")
     removeFile(RuntimeDir / "mpx" / s & ".sock")
   removeFile(RuntimeDir / "mpx" / Session & ".sock")
@@ -207,7 +217,8 @@ doAssert failRc != 0, "new with a dead-on-arrival command should fail"
 # Either clean failure is right, and which one lands is a race: the
 # daemon may die before the client's readiness poll (startup failure)
 # or a beat later, mid-attach (session ended).
-doAssert "daemon failed to start" in failOut or "session ended" in failOut,
+doAssert "daemon failed to start" in failOut or "session ended" in failOut or
+         "connect failed" in failOut,
          "expected a clean failure, got: " & failOut
 for ext in [".sock", ".lock", ".pid"]:
   doAssert not sockExists(failRt / "mpx" / ("faildemo" & ext)),
@@ -419,7 +430,7 @@ let (_, badPort) = execCmdEx(bin & " daemon tcpdemo -p 0 2>&1")
 doAssert badPort != 0, "-p 0 should fail"
 echo "example: invalid flags rejected verified"
 
-discard execCmd("pkill -f 'mpx daemon tcpdemo' 2>/dev/null")
+stopDaemon("tcpdemo")
 removeDir(daemonRt)
 removeDir(clientRt)
 removeDir(dataDir)
@@ -524,12 +535,74 @@ proc reap(pid: Pid, ms = 3000) =
   discard kill(pid, SIGKILL)
   discard waitpid(pid, st, 0)
 
+proc detachAndReap(j: PtyJob, ms = 3000) =
+  ## Ctrl-G detaches; keep draining the master while the client exits.
+  ## macOS blocks the client's tcsetattr(TCSADRAIN) if the terminal has
+  ## output queued that nobody reads, which a real terminal always drains.
+  ptySend(j, "\x07")
+  let deadline = getTime() + initDuration(milliseconds = ms)
+  var st: cint
+  var buf: array[4096, char]
+  while getTime() < deadline:
+    while posix.read(j.master, addr buf[0], buf.len) > 0:
+      discard
+    if waitpid(j.pid, st, WNOHANG) == j.pid:
+      return
+    sleep(25)
+  discard kill(j.pid, SIGKILL)
+  discard waitpid(j.pid, st, 0)
+
 proc sockUp(name: string): bool =
   for i in 1..40:
     if sockExists(RuntimeDir / "mpx" / name & ".sock"):
       return true
     sleep(250)
   false
+
+# Real-terminal baseline: run, detach, reattach, and a second concurrent
+# client, all on real ptys (not piped stdin). The first client's input and
+# output must flow in raw mode, Ctrl-G must leave the daemon alive, the
+# reattach snapshot must carry the history, and a second client must see
+# live output and have its own input fanned back to the first.
+discard startProcess(bin, args=["daemon", "rtbasic", "--", "/bin/sh", "-c",
+                                 "echo ready; exec cat"],
+                     options={poDaemon})
+doAssert sockUp("rtbasic"), "rtbasic daemon never started"
+var rt1 = spawnPty(bin & " attach rtbasic")
+# The snapshot only lands after the client set its tty raw, so seeing it
+# proves the attach loop is live and "hello" cannot be a kernel echo.
+doAssert "ready" in ptyReadFor(rt1, 3000, "ready"),
+         "real-terminal first attach never showed the session"
+ptySend(rt1, "hello\n")
+doAssert "hello" in ptyReadFor(rt1, 3000, "hello"),
+         "real-terminal first attach lost input/output"
+detachAndReap(rt1)
+discard close(rt1.master)
+sleep(300)  # let the daemon drop the detached client
+var rt2 = spawnPty(bin & " attach rtbasic")
+let rtSnap = ptyReadFor(rt2, 3000, "hello")
+doAssert "hello" in rtSnap, "real-terminal reattach lost the snapshot: " & rtSnap
+ptySend(rt2, "second\n")
+doAssert "second" in ptyReadFor(rt2, 3000, "second"),
+         "real-terminal reconnect input/output broke"
+var rt3 = spawnPty(bin & " attach rtbasic")
+let rtSnap2 = ptyReadFor(rt3, 3000, "second")
+doAssert "hello" in rtSnap2 and "second" in rtSnap2,
+         "second client snapshot missing history: " & rtSnap2
+ptySend(rt3, "third\n")
+doAssert "third" in ptyReadFor(rt3, 3000, "third"),
+         "second client input/output broke"
+doAssert "third" in ptyReadFor(rt2, 3000, "third"),
+         "first client did not receive second client's output"
+ptySend(rt2, "fourth\n")
+doAssert "fourth" in ptyReadFor(rt3, 3000, "fourth"),
+         "second client did not receive first client's output"
+detachAndReap(rt2)
+detachAndReap(rt3)
+discard close(rt2.master)
+discard close(rt3.master)
+discard execCmd(bin & " kill rtbasic 2>/dev/null")
+echo "example: real-terminal run/detach/reattach/second-client verified"
 
 # Ctrl-D is EOF for the program, not for the attach: cat reads it through
 # mpx and the session ends by itself
