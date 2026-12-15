@@ -246,6 +246,37 @@ proc connectTcp*(ip: IpAddress, port: int): SocketHandle =
     raise newException(OSError, "connect failed: " & $ip & ":" & $port)
   fd
 
+when defined(windows):
+  proc setBlocking*(fd: SocketHandle) =
+    ## Undo setNonBlocking: an in-flight nonblocking connect leaves the
+    ## socket nonblocking, and a receive timeout means nothing on a
+    ## nonblocking socket.
+    var mode: culong = 0
+    discard ioctlsocket(fd, FIONBIO, addr mode)
+
+  proc startConnectTcp*(ip: IpAddress, port: int): SocketHandle =
+    ## Begin a connect and return at once: the socket comes back
+    ## nonblocking with the handshake in flight, to be polled with
+    ## select and confirmed with SO_ERROR. Winsock reports a refused
+    ## loopback connect only after two seconds of SYN retries, so probing
+    ## a port range one connect at a time takes minutes; this lets the
+    ## client probe the whole window at once. Raises OSError only when
+    ## the connect could not even be started.
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    if fd == SocketHandle(-1):
+      raise newException(OSError, "socket failed")
+    setNonBlocking(fd)
+    var saddr: Sockaddr_in
+    saddr.sin_family = AF_INET
+    saddr.sin_port = htons(uint16(port))
+    saddr.sin_addr.s_addr = cast[uint32](ip.address_v4)
+    if connect(fd, cast[ptr SockAddr](addr saddr),
+               sizeof(Sockaddr_in).SockLen) != 0 and
+        wsaGetLastError() != WSAEWOULDBLOCK:
+      sockClose(fd)
+      raise newException(OSError, "connect failed: " & $ip & ":" & $port)
+    fd
+
 proc listenTcp*(ip: IpAddress, port: int): SocketHandle =
   ## Bind and listen on ip:port. Raises OSError if the port is taken.
   let fd = socket(AF_INET, SOCK_STREAM, 0)

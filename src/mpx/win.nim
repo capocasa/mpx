@@ -120,8 +120,10 @@ const
   ERROR_BROKEN_PIPE* = 109'i32
   ERROR_NO_DATA* = 232'i32
 
-  # Winsock nonblocking ioctl command
-  FIONBIO* = clong(0x8004667)
+  # Winsock nonblocking ioctl command. _IOW('f',126,u_long) as winsock2.h
+  # spells it: a truncated literal here fails with WSAEOPNOTSUPP and the
+  # socket stays blocking.
+  FIONBIO* = clong(cast[int32](0x8004667E'u32))
 
   # Winsock socket types (winlean has AF_* but not SOCK_*)
   SOCK_STREAM* = 1'i32

@@ -1,7 +1,7 @@
 import mpx/[protocol, config]
 when defined(windows):
-  import std/[os, atomics]
-  from std/net import parseIpAddress
+  import std/[os, atomics, monotimes]
+  from std/net import parseIpAddress, IpAddress
   import mpx/win
   import mpx/session
 else:
@@ -348,36 +348,146 @@ else:
       sleep(250)
     0
 
-  proc runClient*(sessionName: string, cfg: Config) =
-    # Connect through the daemon's recorded host and port: on Windows the
-    # .port file is the endpoint, there is no unix socket to try first. A
-    # daemon started with -l off loopback recorded the address it bound;
-    # loopback stays the fallback when that address does not answer.
-    let (host, port) = daemonEndpoint(sessionName)
-    if port <= 0:
-      raise newException(OSError, "session not found: " & sessionName)
+  type
+    AttachTry = enum
+      atAttached     # this is our session; the socket stays open
+      atRefused      # a daemon answered, and it is not our session
+      atUnreachable  # nothing listening there
+
+  proc attachHandshake(fd: SocketHandle, sessionName: string): AttachTry =
+    ## Every client arrives over TCP and must name the session, exactly
+    ## like the posix -l path. The reply is read under a receive timeout
+    ## so a listener that takes the connection and never answers (a stale
+    ## .port pointing at some unrelated TCP service) fails quickly
+    ## instead of hanging the attach.
+    if not sendMsg(fd, mkAttach,
+                   sessionName.toOpenArrayByte(0, sessionName.len-1)):
+      return atRefused  # the peer took the connection, then hung up
+    setRecvTimeoutMs(fd, 1000)
+    try:
+      let (kind, _) = recvMsg(fd)
+      result = if kind == mkAttached: atAttached else: atRefused
+    except IOError:
+      result = atUnreachable  # silent, or gone without an answer
+
+  proc tryEndpoint(ip: IpAddress, port: int,
+                   sessionName: string): tuple[res: AttachTry, fd: SocketHandle] =
+    ## One candidate endpoint: connect, then the attach exchange. Only an
+    ## accepted attach keeps the socket; every other path closes it.
     var fd: SocketHandle
-    var connected = false
-    var lastErr: ref OSError
-    for candidate in [localHost(host), "127.0.0.1"]:
-      try:
-        fd = connectTcp(parseIpAddress(candidate), port)
-        connected = true
-        break
-      except OSError as e:
-        lastErr = e
-    if not connected:
-      if cfg.listen.len == 0 or lastErr == nil:
-        raise lastErr
-      let (ip, _) = parseListen(cfg.listen)
+    try:
       fd = connectTcp(ip, port)
-    # Every client arrives over TCP and must name the session, exactly
-    # like the posix -l path.
-    discard sendMsg(fd, mkAttach, sessionName.toOpenArrayByte(0, sessionName.len-1))
-    let (kind, _) = recvMsg(fd)
-    if kind != mkAttached:
+    except OSError:
+      return (atUnreachable, SocketHandle(-1))
+    result.res = attachHandshake(fd, sessionName)
+    if result.res == atAttached:
+      result.fd = fd
+    else:
       discard closeSocket(fd)
-      raise newException(OSError, "attach refused: " & sessionName)
+      result.fd = SocketHandle(-1)
+
+  const
+    ScanWindow = 64    # the same range the posix client scans
+    ScanWaitMs = 1000  # patience for the in-flight connects
+
+  proc scanBasePort(ip: IpAddress, basePort: int, sessionName: string):
+      tuple[res: AttachTry, fd: SocketHandle] =
+    ## Probe the whole base-port window at once. Winsock reports a
+    ## refused connect only after two seconds of SYN retries, so the
+    ## one-port-at-a-time scan the posix client does would take minutes
+    ## here. Every candidate starts connecting nonblocking, whichever
+    ## ones connect within the wait get the attach exchange (a live
+    ## daemon answers at once on loopback and within a round trip over a
+    ## tunnel), and wrong or silent ones are closed. Candidates still
+    ## connecting when the wait runs out never answered and are dropped.
+    var pending: seq[SocketHandle]
+    for p in basePort ..< basePort + ScanWindow:
+      try:
+        pending.add startConnectTcp(ip, p)
+      except OSError:
+        discard
+    result = (atUnreachable, SocketHandle(-1))
+    var refused = false
+    # mono ticks are nanoseconds on every platform
+    let deadline = (getMonoTime().ticks div 1_000_000) + ScanWaitMs.int64
+    while pending.len > 0:
+      var wr: TFdSet
+      FD_ZERO(wr)
+      for fd in pending:
+        FD_SET(fd, wr)
+      let waitMs = deadline - getMonoTime().ticks div 1_000_000
+      if waitMs <= 0:
+        break
+      var tv = Timeval(tv_sec: int32(waitMs div 1000),
+                       tv_usec: int32((waitMs mod 1000) * 1000))
+      if select(0, nil, addr wr, nil, addr tv) <= 0:
+        break  # nothing connected in the time left
+      var still: seq[SocketHandle]
+      var found = SocketHandle(-1)
+      for fd in pending:
+        if found != SocketHandle(-1) or FD_ISSET(fd, wr) == 0:
+          still.add fd
+          continue
+        var err: cint
+        var errLen: SockLen = sizeof(err).SockLen
+        if getsockopt(fd, SOL_SOCKET, SO_ERROR, addr err, addr errLen) == 0 and
+            err == 0:
+          setBlocking(fd)  # the connect left it nonblocking
+          let res = attachHandshake(fd, sessionName)
+          if res == atAttached:
+            found = fd
+            continue
+          if res == atRefused:
+            refused = true
+        discard closeSocket(fd)
+      if found != SocketHandle(-1):
+        for fd in still:
+          discard closeSocket(fd)
+        return (atAttached, found)
+      pending = still
+    for fd in pending:
+      discard closeSocket(fd)
+    if refused:
+      result = (atRefused, SocketHandle(-1))
+
+  proc runClient*(sessionName: string, cfg: Config) =
+    # The .port file is the endpoint: there is no unix socket to try
+    # first. A daemon started with -l off loopback recorded the address
+    # it bound; loopback stays the fallback when that address does not
+    # answer. A remote client has no local .port at all, so -l names
+    # where to look instead: scan the base-port range the posix client
+    # scans (wireguard, a port forward, or a client whose TEMP differs
+    # from the daemon's), and accept only the daemon that answers the
+    # attach with mkAttached.
+    var fd = SocketHandle(-1)
+    var refused = false  # a daemon answered, and it was not ours
+    let (host, port) = daemonEndpoint(sessionName)
+    if port > 0:
+      var endpoints = @[localHost(host)]
+      if endpoints[0] != "127.0.0.1":
+        endpoints.add "127.0.0.1"
+      for endpoint in endpoints:
+        # daemonEndpoint already parsed the host, so this cannot raise
+        let (res, cfd) = tryEndpoint(parseIpAddress(endpoint), port, sessionName)
+        if res == atAttached:
+          fd = cfd
+          break
+        if res == atRefused:
+          refused = true
+    if fd == SocketHandle(-1) and cfg.listen.len > 0:
+      let (ip, basePort) = parseListen(cfg.listen)
+      let (res, cfd) = scanBasePort(ip, basePort, sessionName)
+      if res == atAttached:
+        fd = cfd
+      elif res == atRefused:
+        refused = true
+    if fd == SocketHandle(-1):
+      if refused:
+        raise newException(OSError, "attach refused: " & sessionName)
+      raise newException(OSError, "session not found: " & sessionName)
+    # WSAEventSelect below makes the socket nonblocking and edge-driven;
+    # the handshake timeout has done its job.
+    setRecvTimeoutMs(fd, 0)
 
     let hIn = getStdHandle(STD_INPUT_HANDLE)
     let hOut = getStdHandle(STD_OUTPUT_HANDLE)
