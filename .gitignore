@@ -1,8 +1,10 @@
 /mpx
+/mpx.exe
 /mpxcli
 build/
 example/example
 tests/test1
+/tests/*.exe
 *.sock
 *.out
 nimble.develop

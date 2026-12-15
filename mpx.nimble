@@ -20,6 +20,9 @@ task example, "Run example end-to-end":
 
 task test, "Run tests":
   when defined(windows):
+    # tests/test_windows.nim drives mpx.exe from the working directory,
+    # so build it here instead of relying on a prebuilt copy.
+    exec "nimble c --hints:off -o:mpx.exe src/mpx.nim"
     exec "nimble c -r --hints:off tests/test_windows.nim"
   else:
     exec "nimble c -r --hints:off tests/test1.nim"

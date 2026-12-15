@@ -1,9 +1,11 @@
 # mpx Windows runtime test: the beck-verified flow, scripted
 #
-# Run with: nimble test (on Windows)
+# Run with: nimble test (on Windows), which builds mpx.exe first.
 #
-# Requires mpx.exe in the working directory: CI builds it before
-# `nimble test`, and the beck deploy drops it next to this binary.
+# Working directory: the suite drives mpx.exe as a relative path, so it
+# must sit in the current directory (the repo root under `nimble test`,
+# or wherever the cross-compiled pair was copied). The guard below
+# fails clearly when it is missing.
 #
 # Covers: new cmd (daemon spawn, ConPTY child, TCP listener, .port
 # file), attach roundtrip through the vetted TCP path, Ctrl-G detach,
@@ -17,6 +19,13 @@ const Session = "winsmoke"
 const Shell = "winshell"
 
 let Bin = "mpx.exe"
+
+if not fileExists(Bin):
+  stderr.writeLine "test_windows: " & Bin & " not found in " & getCurrentDir()
+  stderr.writeLine "the suite drives " & Bin & " from the working directory; " &
+    "run `nimble test` (which builds it first) or `nimble c --hints:off " &
+    "-o:mpx.exe src/mpx.nim` from the repo root"
+  quit 1
 
 proc runMpx(args: seq[string], chunks: seq[string] = @[],
             closeAfterMs = 0, secs = 30): tuple[output: string, exitCode: int] =
