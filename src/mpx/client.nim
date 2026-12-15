@@ -1,6 +1,6 @@
 import mpx/[protocol, config]
 when defined(windows):
-  import std/[os, atomics, monotimes]
+  import std/[os, atomics, monotimes, sequtils]  # sequtils: seq delete(slice)
   from std/net import parseIpAddress, IpAddress
   import mpx/win
   import mpx/session
@@ -502,7 +502,60 @@ else:
       raise newException(OSError, "event creation failed: " & $getLastError())
     # WSAEventSelect turns the socket nonblocking, which is why it comes
     # after the attach exchange above: that read must block for its frame.
-    discard wsaEventSelect(fd, sockEv, FD_READ or FD_CLOSE)
+    # FD_WRITE is edge-set when the socket unblocks after a would-block
+    # send: that wake is what resumes the outbound queue below.
+    discard wsaEventSelect(fd, sockEv, FD_READ or FD_WRITE or FD_CLOSE)
+
+    var running = true
+    var detached = false   # Ctrl-G: the one exit that is not news
+    var stdinEof = false   # scripted attach: input done, not an error
+    var inbuf: seq[byte]   # partial frame(s) read off the nonblocking socket
+
+    # Outbound queue: on a nonblocking socket a send can take only a
+    # prefix, and a dropped or half-written frame desyncs the daemon's
+    # stream parse (a big paste fills the socket buffer at once). Frames
+    # go into the queue whole via frameBytes; only the bytes send really
+    # accepted leave it, so the remainder resumes as the same frame in
+    # the same order, and a hard error ends the loop.
+    var outq: seq[byte]    # framed bytes the socket has not taken yet
+    var sendFailed = false # a hard send error: the connection is gone
+
+    proc flushOut() =
+      while outq.len > 0:
+        let w = send(fd, addr outq[0], cint(outq.len), 0)
+        if w > 0:
+          outq.delete(0 ..< w.int)
+        elif w == -1 and wsaGetLastError() == WSAEWOULDBLOCK:
+          break  # socket full: FD_WRITE wakes us when it drains
+        else:
+          sendFailed = true
+          running = false
+          break
+
+    proc queueFrame(kind: MsgKind, payload: openArray[byte] = []) =
+      outq.add frameBytes(kind, payload)
+      flushOut()
+
+    proc drainOut() =
+      ## Best effort before the socket closes: the daemon treats EOF as a
+      ## detach too, but input pasted right before Ctrl-G and the detach
+      ## frame must reach it first. Nonblocking, so wait for writability a
+      ## bounded while instead of spinning.
+      let deadline = (getMonoTime().ticks div 1_000_000) + 1000'i64
+      while outq.len > 0 and not sendFailed:
+        flushOut()
+        if outq.len == 0 or sendFailed:
+          break
+        let waitMs = deadline - getMonoTime().ticks div 1_000_000
+        if waitMs <= 0:
+          break
+        var wr: TFdSet
+        FD_ZERO(wr)
+        FD_SET(fd, wr)
+        var tv = Timeval(tv_sec: int32(waitMs div 1000),
+                         tv_usec: int32((waitMs mod 1000) * 1000))
+        if select(0, nil, addr wr, nil, addr tv) <= 0:
+          break
 
     # Save console state, then raw VT input: line editing, echo, and
     # signal processing off, VT sequences on, so keys arrive as the same
@@ -527,7 +580,7 @@ else:
     if w0 > 0 and h0 > 0:
       w = w0
       h = h0
-    discard sendMsg(fd, mkResize,
+    queueFrame(mkResize,
       [byte(w shr 8), byte(w and 0xff), byte(h shr 8), byte(h and 0xff)])
     watch.w.store(w, moRelaxed)
     watch.h.store(h, moRelaxed)
@@ -539,11 +592,6 @@ else:
       discard setConsoleMode(hIn, oldIn)
       discard setConsoleMode(hOut, oldOut)
       raise newException(OSError, "CreateThread failed: " & $getLastError())
-
-    var running = true
-    var detached = false   # Ctrl-G: the one exit that is not news
-    var stdinEof = false   # scripted attach: input done, not an error
-    var inbuf: seq[byte]  # partial frame(s) read off the nonblocking socket
 
     proc handleSocket(fd: SocketHandle, hOut: Handle) =
       ## FD_READ is edge-set once per arrival: whatever landed before the
@@ -599,35 +647,46 @@ else:
           stdinWatch.spin.release()
           if n == 0:
             continue
+          if not running:
+            break  # send failed: the loop is already over
           # Ctrl-G (BEL) detaches; everything else reaches the program.
           # Detach only on a lone keypress: a BEL inside pasted text must
-          # not kick the client out of the session.
+          # not kick the client out of the session. The detach frame
+          # queues behind any input already pending, so nothing pasted
+          # before it is lost.
           if n == 1 and stdinWatch.bufs[slot][0] == CtrlG:
-            discard sendMsg(fd, mkDetach)
+            queueFrame(mkDetach)
             detached = true
             running = false
           else:
-            discard sendMsg(fd, mkInput,
+            queueFrame(mkInput,
               toOpenArray(stdinWatch.bufs[slot], 0, n - 1))
           stdinWatch.spin.acquire()
           stdinWatch.lens[slot] = 0
           stdinWatch.spin.release()
         if stdinWatch.eof.load(moRelaxed):
-          stdinEof = true
+          if not sendFailed:
+            stdinEof = true
           running = false
       elif idx == 1:
         # The poller saw the console move: claim the new size for the
         # session.
         let w = watch.w.load(moAcquire)
         let h = watch.h.load(moAcquire)
-        discard sendMsg(fd, mkResize,
+        queueFrame(mkResize,
           [byte(w shr 8), byte(w and 0xff), byte(h shr 8), byte(h and 0xff)])
       elif idx == 2:
         # daemon -> console. WSAEnumNetworkEvents is the reset.
         var ne: WSANETWORKEVENTS
         discard WSAEnumNetworkEvents(fd, sockEv, addr ne)
-        if (ne.lNetworkEvents and (FD_READ or FD_CLOSE)) != 0:
+        if (ne.lNetworkEvents and FD_WRITE) != 0 and running:
+          flushOut()  # the socket drained: push what was left over
+        if (ne.lNetworkEvents and (FD_READ or FD_CLOSE)) != 0 and running:
           handleSocket(fd, hOut)
+
+    # Whatever ended the loop, push what is left (queued input and the
+    # detach frame) before the socket closes.
+    drainOut()
 
     # A session that vanished under us (daemon exit, mpx kill) is an
     # error, not a silent success. Detach and stdin EOF are the only

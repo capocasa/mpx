@@ -1,5 +1,7 @@
 /mpx
 /mpx.exe
+/win_echo.exe
+/win_echo.out
 /mpxcli
 build/
 example/example

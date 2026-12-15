@@ -10,15 +10,22 @@
 # Covers: new cmd (daemon spawn, ConPTY child, TCP listener, .port
 # file), attach roundtrip through the vetted TCP path, Ctrl-G detach,
 # stdin-EOF detach, snapshot on reattach, default-shell probe, ls,
-# kill with file sweep.
+# large-paste stress through the client's outbound queue, kill with
+# file sweep.
 
 import std/[os, osproc, strutils, streams]
-import mpx/runtime
+from std/net import parseIpAddress
+from std/winlean import SocketHandle, closesocket, accept, `==`
+from mpx/win import initWinsock
+import mpx/[runtime, protocol]
 
 const Session = "winsmoke"
 const Shell = "winshell"
+const Paste = "winpaste"
 
 let Bin = "mpx.exe"
+# Session program for the large-paste stress test (tests/win_echo.nim).
+let EchoHelper = "win_echo.exe"
 
 if not fileExists(Bin):
   stderr.writeLine "test_windows: " & Bin & " not found in " & getCurrentDir()
@@ -58,7 +65,7 @@ const IdNew = "identnew"   # the younger daemon that takes the freed port
 
 # Sweep leftovers from a previous run; kill of a dead session is
 # expected to die (stale-file cleanup), the exit code is ignored
-for s in [Session, Shell, IdOld, IdNew, "winargs"]:
+for s in [Session, Shell, IdOld, IdNew, "winargs", Paste]:
   discard runMpx(@["kill", s], secs = 15)
 
 # new cmd: daemon spawns detached, client attaches, `echo zkmark`
@@ -126,8 +133,174 @@ doAssert not fileExists(mpxDir() / (IdOld & ".port")),
   "attach should have swept the stale .port"
 echo "test: stale .port identity verified (ls, attach)"
 
+# Outbound queue under a stalled peer: the client socket is nonblocking
+# under WSAEventSelect, so a big paste exceeds what the kernel buffers.
+# This fake daemon accepts the attach, answers it, then stops reading
+# while 1 MiB is pumped through mpx stdin: the client's send has to hit
+# WSAEWOULDBLOCK and queue the rest instead of dropping or splitting
+# frames. Once the peer reads again the whole paste must arrive in
+# order, followed by the detach frame queued behind it.
+block:
+  const QSession = "winqueue"
+  const QueuePaste = 1024 * 1024
+  let portFile = mpxDir() / (QSession & ".port")
+  if fileExists(portFile):
+    removeFile(portFile)
+  var payload = newStringOfCap(QueuePaste)
+  for lineNo in 0 ..< QueuePaste div 64:
+    var line = "Q" & align($lineNo, 6, '0') & ":"
+    while line.len < 63:
+      line.add 'q'
+    payload.add line
+    payload.add '\r'
+  doAssert payload.len == QueuePaste
+
+  initWinsock()
+  var listenFd = SocketHandle(-1)
+  var qport = 0
+  for p in 4820 ..< 4880:
+    try:
+      listenFd = listenTcp(parseIpAddress("127.0.0.1"), p)
+      qport = p
+      break
+    except OSError:
+      continue
+  doAssert listenFd != SocketHandle(-1),
+    "no free loopback port for the queue test"
+  writeFile(portFile, "127.0.0.1:" & $qport)
+
+  let c = startProcess(Bin, args = @["attach", QSession],
+                       options = {poStdErrToStdOut})
+  let cfd = accept(listenFd, nil, nil)
+  doAssert cfd != SocketHandle(-1), "queue test accept failed"
+  discard closesocket(listenFd)
+  setRecvTimeoutMs(cfd, 15000)
+  let (akind, apayload) = recvMsg(cfd)
+  doAssert akind == mkAttach, "expected mkAttach, got " & $akind
+  doAssert cast[string](apayload) == QSession,
+    "attach named the wrong session: " & cast[string](apayload)
+  doAssert sendMsg(cfd, mkAttached, [0'u8]), "mkAttached send failed"
+
+  # Stall here: read nothing while the paste fills the client's queue.
+  var off = 0
+  while off < payload.len:
+    let n = min(16384, payload.len - off)
+    c.inputStream.write(payload[off ..< off + n])
+    off += n
+  c.inputStream.flush()
+  sleep(500)
+  c.inputStream.write("\a")  # lone BEL: detach queued behind the paste
+  c.inputStream.flush()
+  sleep(200)
+
+  var got = newStringOfCap(QueuePaste)
+  var sawResize = false
+  var sawDetach = false
+  var frames = 0
+  while not sawDetach and frames < 100000:
+    let (k, pl) = recvMsg(cfd)
+    inc frames
+    case k
+    of mkInput:
+      var chunk = newString(pl.len)
+      if pl.len > 0:
+        copyMem(addr chunk[0], addr pl[0], pl.len)
+      got.add chunk
+    of mkResize:
+      sawResize = true
+    of mkDetach:
+      sawDetach = true
+    else:
+      discard
+  discard closesocket(cfd)
+  discard c.waitForExit(20 * 1000)
+  if c.running:
+    c.kill()
+  let cOut = c.outputStream.readAll()
+  let cCode = c.peekExitCode()
+  c.close()
+  if fileExists(portFile):
+    removeFile(portFile)
+  doAssert sawResize, "client never sent its initial resize: " & cOut
+  doAssert sawDetach, "detach frame never arrived behind the queued paste"
+  doAssert got.len == payload.len,
+    "stalled-peer paste lost bytes: got " & $got.len & " of " &
+    $payload.len & " client output: " & cOut
+  doAssert got == payload,
+    "stalled-peer paste arrived mangled or out of order"
+  doAssert cCode == 0 and "session ended" notin cOut,
+    "client failed after the queued paste (exit " & $cCode & "): " & cOut
+  echo "test: stalled-peer paste (" & $payload.len & " bytes) queued and flushed intact"
+
+# Large paste stress: 128 KiB written through mpx stdin must reach the
+# session program whole. The client socket is nonblocking under
+# WSAEventSelect, so this overruns the send buffer and exercises the
+# outbound queue and FD_WRITE; a dropped or split frame desyncs the
+# daemon's frame parser and disconnects the client. win_echo.exe counts
+# the bytes that arrive before the ENDMARK line and records the count in
+# a file, so the assertion is exact rather than a substring hunt.
+block:
+  if not fileExists(EchoHelper):
+    stderr.writeLine "test_windows: " & EchoHelper & " not found in " &
+      getCurrentDir() & "; compile tests/win_echo.nim to " & EchoHelper &
+      " (or run `nimble test`, which builds both)"
+    quit 1
+  const Lines = 2048       # 2048 x 64 = 128 KiB
+  const LineLen = 64       # 63 chars + CR
+  var payload = newStringOfCap(Lines * LineLen)
+  for i in 0 ..< Lines:
+    var line = "P" & align($i, 6, '0') & ":"
+    while line.len < LineLen - 1:
+      line.add 'x'
+    payload.add line
+    payload.add '\r'
+  let total = payload.len
+
+  let helper = getCurrentDir() / EchoHelper
+  let resultPath = getCurrentDir() / "win_echo.out"
+  if fileExists(resultPath):
+    removeFile(resultPath)
+  let p = startProcess(Bin, args = @["new", Paste, helper, resultPath],
+                       options = {poStdErrToStdOut})
+  sleep(1500)  # session up and the helper in raw mode
+  var off = 0
+  while off < payload.len:
+    let n = min(4096, payload.len - off)
+    p.inputStream.write(payload[off ..< off + n])
+    off += n
+  p.inputStream.write("ENDMARK\r")
+  p.inputStream.flush()
+  var done = false
+  for _ in 0 ..< 600:  # up to 60s for the paste to drain
+    if fileExists(resultPath) and "DONE" in readFile(resultPath):
+      done = true
+      break
+    if not p.running:
+      break
+    sleep(100)
+  sleep(700)  # let the count line reach the client's stdout
+  p.inputStream.close()  # stdin EOF: clean client exit
+  discard p.waitForExit(20 * 1000)
+  if p.running:
+    p.kill()
+  let captured = p.outputStream.readAll()
+  let code = p.peekExitCode()
+  p.close()
+  doAssert done, "large paste never finished: " & captured
+  let result = readFile(resultPath)
+  doAssert ("DONE COUNT=" & $total) in result,
+    "large paste lost or mangled bytes (expected " & $total & "): " & result &
+    " client output: " & captured
+  doAssert code == 0 and "session ended" notin captured,
+    "client desynced or disconnected during large paste (exit " & $code &
+    "): " & captured
+  doAssert "COUNT=" & $total & " DONE" in captured,
+    "count line missing from client output: " & captured
+  removeFile(resultPath)
+  echo "test: large paste (" & $total & " bytes) roundtripped intact"
+
 # kill sweeps processes and files
-for s in [Session, Shell, IdNew, "winargs"]:
+for s in [Session, Shell, IdNew, "winargs", Paste]:
   let k = runMpx(@["kill", s], secs = 20)
   doAssert k.exitCode == 0, "kill " & s & " failed: " & k.output
   doAssert not fileExists(mpxDir() / (s & ".port")),
