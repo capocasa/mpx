@@ -310,19 +310,35 @@ proc main() =
     when defined(windows):
       # TerminateProcess is blunt, but a detached daemon has no console
       # to post a graceful close to; the sweep below is the cleanup a
-      # graceful exit would have done.
+      # graceful exit would have done. SYNCHRONIZE buys the wait: the
+      # daemon's job handle closes as its process tears down, which is
+      # what takes the pty child tree down, and the wait makes sure that
+      # has happened before the endpoint files disappear.
       var killed = false
+      var gone = false
       if pid != 0:
-        let h = openProcess(PROCESS_TERMINATE, 0, pid.DWORD)
-        if h != 0:
+        let h = openProcess(PROCESS_TERMINATE or SYNCHRONIZE, 0, pid.DWORD)
+        if h == 0:
+          gone = true
+        else:
           killed = terminateProcess(h, 1) != 0
+          if killed:
+            # Bounded: a wedged termination must not hang kill forever.
+            discard waitForSingleObject(h, 5000)
           discard closeHandle(h)
+      else:
+        gone = true
       if killed:
         echo "killed ", pid
-        sleep(100)
         cleanSessionFiles(sessionName)
       else:
-        die("no daemon found for session: " & sessionName)
+        # The daemon answered a moment ago and is gone now: whatever the
+        # endpoint files still say, nothing is serving them.
+        cleanSessionFiles(sessionName)
+        if gone:
+          die("daemon process is gone: " & sessionName)
+        else:
+          die("could not terminate daemon: " & sessionName)
     else:
       if pid != 0 and posix.kill(pid.Pid, SIGTERM) == 0:
         echo "killed ", pid

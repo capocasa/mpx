@@ -10,12 +10,14 @@
 # Covers: new cmd (daemon spawn, ConPTY child, TCP listener, .port
 # file), attach roundtrip through the vetted TCP path, Ctrl-G detach,
 # stdin-EOF detach, snapshot on reattach, default-shell probe, ls,
-# large-paste stress through the client's outbound queue, kill with
-# file sweep.
+# large-paste stress through the client's outbound queue, kill with the
+# whole pty child tree (job object) and file sweep.
 
 import std/[os, osproc, strutils, streams]
 from std/net import parseIpAddress
-from std/winlean import SocketHandle, closesocket, accept, `==`
+from std/winlean import SocketHandle, closesocket, accept, `==`,
+  openProcess, closeHandle, waitForSingleObject, SYNCHRONIZE, WAIT_TIMEOUT,
+  DWORD
 from mpx/win import initWinsock
 import mpx/[runtime, protocol]
 
@@ -65,10 +67,83 @@ proc runMpx(args: seq[string], chunks: seq[string] = @[],
 
 const IdOld = "identold"   # dies hard mid-run, port gets re-claimed
 const IdNew = "identnew"   # the younger daemon that takes the freed port
+const TreeSession = "wintree"   # mpx kill must take the child tree down
+const JobSession = "winjob"     # taskkill must take it down via job close
+
+proc pidAlive(pid: int): bool =
+  ## The question `Get-Process -Id <pid>` answers: is there a process
+  ## with this pid? OpenProcess refuses a pid nobody holds, and a
+  ## signaled handle means the process has already exited.
+  if pid <= 0:
+    return false
+  let h = openProcess(SYNCHRONIZE, 0, pid.DWORD)
+  if h == 0:
+    return false
+  result = waitForSingleObject(h, 0) == WAIT_TIMEOUT
+  discard closeHandle(h)
+
+proc waitPidGone(pid: int, secs = 10): bool =
+  for _ in 0 ..< secs * 10:
+    if not pidAlive(pid):
+      return true
+    sleep(100)
+  false
+
+proc startPidSession(session: string):
+    tuple[daemonPid, childPid, grandPid: int] =
+  ## Starts a session whose program records its own pid and spawns a
+  ## grandchild in a console of its own that records its pid too, then
+  ## both idle. The grandchild is the one only the job object can reap:
+  ## a daemon death takes its console client down with the conhost, but
+  ## a process off that console outlives it. The lone BEL detaches the
+  ## client and leaves the daemon running.
+  let dir = getTempDir() / "mpx_tree_test"
+  createDir(dir)
+  let childPidPath = dir / "child.pid"
+  let grandPidPath = dir / "grandchild.pid"
+  let grandScript = dir / "grand.ps1"
+  let childScript = dir / "child.ps1"
+  for f in [childPidPath, grandPidPath]:
+    if fileExists(f):
+      removeFile(f)
+  writeFile(grandScript,
+    "$PID | Set-Content '" & grandPidPath.replace("'", "''") & "'\n" &
+    "Start-Sleep 300\n")
+  writeFile(childScript,
+    "$PID | Set-Content '" & childPidPath.replace("'", "''") & "'\n" &
+    "Start-Process -WindowStyle Hidden -FilePath powershell.exe " &
+    "-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File'," &
+    "'" & grandScript.replace("'", "''") & "')\n" &
+    "Start-Sleep 300\n")
+  let started = runMpx(@["new", session, "--", "powershell.exe",
+                         "-NoProfile", "-ExecutionPolicy", "Bypass",
+                         "-File", childScript],
+                       chunks = @["\a"], secs = 40)
+  doAssert started.exitCode == 0,
+    "pid session " & session & " failed: " & started.output
+  proc readPid(path: string): int =
+    ## Poll up to 20s: powershell needs a moment to start and write.
+    for _ in 0 ..< 200:
+      if fileExists(path):
+        try:
+          result = readFile(path).strip.parseInt
+        except ValueError:
+          result = 0
+        if result > 0:
+          return
+      sleep(100)
+  result.childPid = readPid(childPidPath)
+  doAssert result.childPid > 0, "child never recorded its pid in " & childPidPath
+  result.grandPid = readPid(grandPidPath)
+  doAssert result.grandPid > 0,
+    "grandchild never recorded its pid in " & grandPidPath
+  result.daemonPid =
+    readFile(mpxDir() / (session & ".pid")).strip.parseInt
 
 # Sweep leftovers from a previous run; kill of a dead session is
 # expected to die (stale-file cleanup), the exit code is ignored
-for s in [Session, Shell, IdOld, IdNew, "winargs", Paste, ArgvSession]:
+for s in [Session, Shell, IdOld, IdNew, "winargs", Paste, ArgvSession,
+          TreeSession, JobSession]:
   discard runMpx(@["kill", s], secs = 15)
 
 # new cmd: daemon spawns detached, client attaches, `echo zkmark`
@@ -343,6 +418,69 @@ block:
   removeFile(argvPath)
   putEnv("MPX_ARGV_OUT", "")
   echo "test: command-line quoting round-tripped " & $trickyArgs.len & " args"
+
+# mpx kill takes the whole child tree down, not just the daemon: the
+# pty child sits in a job object with kill-on-close, so its descendants
+# die with the daemon however the daemon dies.
+block:
+  let pids = startPidSession(TreeSession)
+  doAssert pidAlive(pids.daemonPid),
+    "daemon pid " & $pids.daemonPid & " was not running before kill"
+  doAssert pidAlive(pids.childPid),
+    "child pid " & $pids.childPid & " was not running before kill"
+  doAssert pidAlive(pids.grandPid),
+    "grandchild pid " & $pids.grandPid & " was not running before kill"
+  # A stale lock like the one an auto-named session claims: kill sweeps
+  # it along with the endpoint and pid files.
+  writeFile(mpxDir() / (TreeSession & ".lock"), "stale")
+  let k = runMpx(@["kill", TreeSession], secs = 20)
+  doAssert k.exitCode == 0, "kill " & TreeSession & " failed: " & k.output
+  doAssert "killed " & $pids.daemonPid in k.output,
+    "kill did not report the daemon pid: " & k.output
+  doAssert waitPidGone(pids.daemonPid),
+    "daemon pid " & $pids.daemonPid & " still exists after kill"
+  doAssert waitPidGone(pids.childPid),
+    "pty child pid " & $pids.childPid & " survived kill"
+  doAssert waitPidGone(pids.grandPid),
+    "pty grandchild pid " & $pids.grandPid & " survived kill"
+  for ext in [".port", ".pid", ".lock"]:
+    doAssert not fileExists(mpxDir() / (TreeSession & ext)),
+      TreeSession & ext & " survived kill"
+  removeDir(getTempDir() / "mpx_tree_test")
+  echo "test: kill took daemon " & $pids.daemonPid & ", child " &
+    $pids.childPid & " and grandchild " & $pids.grandPid & " down, " &
+    "swept files"
+
+# A daemon that dies hard (taskkill, a crash) still reaps its child
+# tree: the kernel closes the job handle on process teardown and
+# kill-on-close does the rest. Nothing in mpx gets to run on this path,
+# and the detached grandchild is the proof: a console client goes down
+# with the conhost, an off-console process only a job can take.
+block:
+  let pids = startPidSession(JobSession)
+  doAssert pidAlive(pids.childPid),
+    "child pid " & $pids.childPid & " was not running before taskkill"
+  doAssert pidAlive(pids.grandPid),
+    "grandchild pid " & $pids.grandPid & " was not running before taskkill"
+  let tk = execCmdEx("taskkill /F /PID " & $pids.daemonPid)
+  doAssert "SUCCESS" in tk.output.toUpperAscii,
+    "taskkill of the daemon failed: " & tk.output
+  doAssert waitPidGone(pids.daemonPid),
+    "daemon pid " & $pids.daemonPid & " survived taskkill"
+  doAssert waitPidGone(pids.childPid),
+    "pty child pid " & $pids.childPid & " outlived the taskkill"
+  doAssert waitPidGone(pids.grandPid),
+    "pty grandchild pid " & $pids.grandPid & " outlived the taskkill: " &
+    "the job object did not reap it"
+  # The endpoint files are the daemon's to sweep, and a hard kill gives
+  # it no chance: mpx kill of the dead session sweeps them and dies.
+  discard runMpx(@["kill", JobSession], secs = 20)
+  for ext in [".port", ".pid", ".lock"]:
+    doAssert not fileExists(mpxDir() / (JobSession & ext)),
+      JobSession & ext & " survived the stale sweep"
+  removeDir(getTempDir() / "mpx_tree_test")
+  echo "test: taskkill on the daemon reaped child " & $pids.childPid &
+    " and grandchild " & $pids.grandPid & " via job close"
 
 # kill sweeps processes and files
 for s in [Session, Shell, IdNew, "winargs", Paste, ArgvSession]:

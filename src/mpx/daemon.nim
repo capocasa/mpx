@@ -36,6 +36,22 @@ when defined(windows):
   proc release(s: var Spin) =
     s.held.store(false, moRelease)
 
+  # The console control handler runs on a system thread that has no Nim
+  # runtime state and must not allocate, so all it touches is this
+  # handle: set by runDaemon, cleared before the event is closed.
+  var ctrlStopEv: Handle
+
+  proc consoleCtrlHandler(dwCtrlType: DWORD): WINBOOL {.stdcall.} =
+    case dwCtrlType
+    of CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT,
+       CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT:
+      let h = ctrlStopEv
+      if h != Handle(0):
+        discard setEvent(h)
+      result = 1  # handled: the default handler would hard-kill us
+    else:
+      result = 0
+
 type
   Client = object
     fd: SocketHandle
@@ -475,6 +491,18 @@ when defined(windows):
         listenEv == Handle(-1):
       raise newException(OSError, "event creation failed: " & $getLastError())
     discard wsaEventSelect(endpoint.listenFd, listenEv, FD_ACCEPT)
+    # A foreground `mpx daemon` owns a console: Ctrl-C, Ctrl-Break and the
+    # console closing must fall into the cleanup below instead of killing
+    # the daemon mid-flight and leaving its endpoint files behind. A
+    # detached daemon (the usual `mpx new` re-exec) has no console, so
+    # SetConsoleCtrlHandler fails and nothing changes for it.
+    #
+    # setEvent is called from the handler's thread: bind its dynlib symbol
+    # here first so two threads never race to resolve it. Poking inEv
+    # (auto-reset, nothing queued yet) is harmless.
+    ctrlStopEv = session.stopEv
+    discard setEvent(session.inEv)
+    discard SetConsoleCtrlHandler(consoleCtrlHandler, 1)
     let reader = CreateThread(nil, 0, ptyReaderProc,
                               cast[pointer](addr session), 0, nil)
     let writer = CreateThread(nil, 0, ptyWriterProc,
@@ -557,6 +585,8 @@ when defined(windows):
           session.dropClient(fd)
 
     # Cleanup
+    discard SetConsoleCtrlHandler(consoleCtrlHandler, 0)
+    ctrlStopEv = Handle(0)
     discard setEvent(session.stopEv)  # releases the writer thread
     # Bounded: the writer may be sitting in a WriteFile the console is
     # not draining; the process exit below reaps it either way.

@@ -190,6 +190,8 @@ else:
       hProcess*: Handle # signaled when the child exits; the daemon can
                         # WaitForSingleObject on it instead of fishing
                         # the exit out of the read side
+      hJob*: Handle     # job holding the child tree with kill-on-close: the
+                        # kernel reaps it when the daemon dies hard
 
   proc quoteArg*(s: string): string =
     ## Inverse of CommandLineToArgvW/MSVCRT parsing, so an argv element
@@ -235,6 +237,22 @@ else:
     size.x = width.SHORT
     size.y = height.SHORT
 
+    # Job object with kill-on-close, made before anything else so the
+    # child can be born into it. A daemon that dies hard
+    # (TerminateProcess, taskkill, a crash) still takes the program and
+    # everything it started down with it: the kernel closes the handle
+    # and the job dies.
+    let hJob = CreateJobObjectW(nil, nil)
+    if hJob == Handle(0):
+      raise newException(OSError, "CreateJobObjectW failed: " & $getLastError())
+    var ji: JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    ji.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if SetInformationJobObject(hJob, JobObjectExtendedLimitInformationClass,
+                               addr ji, int32(sizeof(ji))) == 0:
+      let err = getLastError()
+      discard closeHandle(hJob)
+      raise newException(OSError, "SetInformationJobObject failed: " & $err)
+
     # Two anonymous pipes. inWrite is where we push bytes for the child,
     # outRead is where its output lands; the other two ends belong to the
     # pseudoconsole after CreatePseudoConsole takes them.
@@ -247,6 +265,7 @@ else:
                                  bInheritHandle: 1)
     if createPipe(inRead, inWrite, sa, 0) == 0 or
         createPipe(outRead, outWrite, sa, 0) == 0:
+      discard closeHandle(hJob)
       raise newException(OSError, "CreatePipe failed: " & $getLastError())
 
     var hpc: HPCON
@@ -256,6 +275,7 @@ else:
     if hr != 0:
       discard closeHandle(inWrite)
       discard closeHandle(outRead)
+      discard closeHandle(hJob)
       raise newException(OSError, "CreatePseudoConsole failed: " & $hr)
 
     # Attribute list carrying the pseudoconsole: this is how the child
@@ -290,6 +310,7 @@ else:
       discard closeHandle(inWrite)
       discard closeHandle(outRead)
       ClosePseudoConsole(hpc)
+      discard closeHandle(hJob)
       raise newException(OSError, "proc thread attribute list failed: " &
         $getLastError())
 
@@ -302,22 +323,43 @@ else:
     # the command line, the same deal execvp gives a bare "cmd" on posix. A
     # non-null lpApplicationName must be a real path; a bare name fails
     # with ERROR_FILE_NOT_FOUND.
+    #
+    # CREATE_SUSPENDED: the child must not run a single instruction before
+    # it is in the job, or it could spawn something that escapes it.
     if createProcessW(nil, newWideCString(cmdline), nil, nil, 0,
-                      EXTENDED_STARTUPINFO_PRESENT, nil, nil,
-                      si[].StartupInfo, pi) == 0:
+                      EXTENDED_STARTUPINFO_PRESENT or CREATE_SUSPENDED,
+                      nil, nil, si[].StartupInfo, pi) == 0:
       DeleteProcThreadAttributeList(si[].lpAttributeList)
+      dealloc(si)
       discard closeHandle(inWrite)
       discard closeHandle(outRead)
       ClosePseudoConsole(hpc)
+      discard closeHandle(hJob)
       raise newException(OSError, "CreateProcessW failed for " & exe & ": " &
         $getLastError())
     DeleteProcThreadAttributeList(si[].lpAttributeList)
     dealloc(si)
 
+    if AssignProcessToJobObject(hJob, pi.hProcess) == 0 or
+        resumeThread(pi.hThread) < 0:
+      # No job, no session: a program the daemon cannot reap on its own
+      # death is worse than a failed start. Kill the still-suspended
+      # child and release everything instead of leaking it.
+      let err = getLastError()
+      discard terminateProcess(pi.hProcess, 1)
+      discard closeHandle(pi.hThread)
+      discard closeHandle(pi.hProcess)
+      discard closeHandle(hJob)
+      discard closeHandle(inWrite)
+      discard closeHandle(outRead)
+      ClosePseudoConsole(hpc)
+      raise newException(OSError, "child job setup failed: " & $err)
+
     result.hpc = hpc
     result.inWrite = inWrite
     result.outRead = outRead
     result.hProcess = pi.hProcess
+    result.hJob = hJob
     discard closeHandle(pi.hThread)
 
   proc setSize*(pty: Pty, width, height: uint16) =
@@ -350,3 +392,5 @@ else:
     ClosePseudoConsole(pty.hpc)
     discard closeHandle(pty.outRead)
     discard closeHandle(pty.hProcess)
+    # Kill-on-close: whatever of the tree outlived the console goes now.
+    discard closeHandle(pty.hJob)
