@@ -1,0 +1,448 @@
+# Platform-neutral unit tests: run on POSIX and Windows.
+#
+# Run with: nimble test, which also runs the platform suites
+# (tests/test1.nim on POSIX, tests/test_windows.nim on Windows).
+#
+# Nothing here may import std/posix or spawn a pty: those tests stay in
+# tests/test1.nim. Endpoint naming goes through EndpointExt so the same
+# expectations hold for .sock on POSIX and .port on Windows.
+
+import std/[unittest, os, strutils]
+import mpx/[protocol, session, log, config, cli, runtime]
+import ttty/[terminal, grid]
+when defined(windows):
+  from mpx/win import initWinsock
+
+when defined(windows):
+  # isActive and the session probes use Winsock; WSAStartup must run
+  # before the first socket call in the process.
+  initWinsock()
+
+proc tempTestDir(tag: string): string =
+  ## Per-process scratch directory so runs never share session endpoints.
+  getTempDir() / ("mpx_test_" & tag & "_" & $getCurrentProcessId())
+
+# Protocol tests
+suite "protocol framing":
+  test "frame roundtrip":
+    let payload = @[byte 0, 1, 2, 3, 250, 255]
+    var buf = frameBytes(mkOutput, payload)
+    check buf.len == 6 + payload.len
+    check buf[0] == 2'u8                # protocol version
+    check buf[1] == byte(ord(mkOutput))
+    var kind: MsgKind
+    var got: seq[byte]
+    check takeFrame(buf, kind, got)
+    check kind == mkOutput
+    check got == payload
+    check buf.len == 0
+    check not takeFrame(buf, kind, got)
+
+  test "empty payload roundtrip":
+    var buf = frameBytes(mkDetach, [])
+    check buf.len == 6
+    var kind: MsgKind
+    var got: seq[byte]
+    check takeFrame(buf, kind, got)
+    check kind == mkDetach
+    check got.len == 0
+
+  test "incomplete headers and payloads are held back":
+    var full = frameBytes(mkInput, @[byte 65, 66, 67])
+    var kind: MsgKind
+    var got: seq[byte]
+    for cut in 0 ..< full.len:
+      var partial = full[0 ..< cut]
+      check not takeFrame(partial, kind, got)
+      check partial.len == cut  # an incomplete frame is left untouched
+
+  test "malformed version header raises":
+    var buf = frameBytes(mkInput, @[byte 1])
+    buf[0] = 3'u8
+    var kind: MsgKind
+    var got: seq[byte]
+    expect(IOError):
+      discard takeFrame(buf, kind, got)
+
+  test "oversize length header raises":
+    var buf = frameBytes(mkOutput, @[byte 1])
+    # 0xFFFFFFFF payload length: past the protocol's 0xFFFFFF cap
+    buf[2] = 0xFF'u8
+    buf[3] = 0xFF'u8
+    buf[4] = 0xFF'u8
+    buf[5] = 0xFF'u8
+    var kind: MsgKind
+    var got: seq[byte]
+    expect(IOError):
+      discard takeFrame(buf, kind, got)
+
+  test "frameBytes rejects payloads past the cap":
+    expect(IOError):
+      discard frameBytes(mkOutput, newSeq[byte](0x1000000))
+
+# Session path and endpoint naming
+test "socketPath sits under mpxDir with the platform endpoint extension":
+  let path = socketPath("test")
+  check "mpx" in path
+  check path.endsWith("test" & EndpointExt)
+  check path == mpxDir() / "test" & EndpointExt
+
+test "mpxDir falls back when the runtime dir is unwritable":
+  let base = getTempDir()
+  let blocked = base / ("mpx_blocked_runtime_" & $getCurrentProcessId())
+  removeFile(blocked)
+  writeFile(blocked, "not a directory")
+  when defined(windows):
+    # runtimeDir prefers TEMP; point it at a regular file so mpxDir has
+    # to fall through to getTempDir (GetTempPath checks TMP first).
+    let oldTemp = getEnv("TEMP")
+    let oldTmp = getEnv("TMP")
+    putEnv("TEMP", blocked)
+    putEnv("TMP", base)
+  else:
+    let oldRuntime = getEnv("XDG_RUNTIME_DIR")
+    putEnv("XDG_RUNTIME_DIR", blocked)
+  try:
+    let dir = mpxDir()
+    check dir != blocked / "mpx"
+    check dirExists(dir)
+  finally:
+    when defined(windows):
+      putEnv("TEMP", oldTemp)
+      putEnv("TMP", oldTmp)
+    else:
+      putEnv("XDG_RUNTIME_DIR", oldRuntime)
+    removeFile(blocked)
+
+test "cleanSessionFiles sweeps endpoint, pid and lock":
+  let dir = tempTestDir("clean")
+  removeDir(dir)
+  createDir(dir / "mpx")
+  when defined(windows):
+    let oldTemp = getEnv("TEMP")
+    putEnv("TEMP", dir)
+  else:
+    let oldRuntime = getEnv("XDG_RUNTIME_DIR")
+    putEnv("XDG_RUNTIME_DIR", dir)
+  let name = "mpxtest_" & $getCurrentProcessId()
+  try:
+    for ext in [EndpointExt, ".pid", ".lock"]:
+      writeFile(dir / "mpx" / (name & ext), "")
+    check pathPresent(dir / "mpx" / (name & EndpointExt))
+    cleanSessionFiles(name)
+    for ext in [EndpointExt, ".pid", ".lock"]:
+      check not pathPresent(dir / "mpx" / (name & ext))
+  finally:
+    cleanSessionFiles(name)
+    when defined(windows):
+      putEnv("TEMP", oldTemp)
+    else:
+      putEnv("XDG_RUNTIME_DIR", oldRuntime)
+    removeDir(dir)
+
+test "resolveSession named passes through":
+  check resolveSession("work") == "work"
+
+test "defaultName is cwd basename":
+  let temp = getTempDir()
+  let realCwd = getCurrentDir()
+  let realHome = getEnv("HOME")
+  let realUserProfile = getEnv("USERPROFILE")
+  putEnv("HOME", "/nonexistent_home")
+  when defined(windows):
+    putEnv("USERPROFILE", "/nonexistent_home")
+  try:
+    setCurrentDir(temp)
+    check defaultName() == lastPathPart(temp)
+  finally:
+    setCurrentDir(realCwd)
+    putEnv("HOME", realHome)
+    when defined(windows):
+      putEnv("USERPROFILE", realUserProfile)
+
+# CLI tests
+suite "cli":
+  test "no flags means plain defaults":
+    let o = parseCliArgs(@["daemon", "work"])
+    check o.listen == ""
+    check o.port == 0
+    check not o.log
+    check o.sessions == @["daemon", "work"]
+
+  test "short and long listen":
+    check parseCliArgs(@["daemon", "work", "-l", "10.0.0.4:4534"]).listen == "10.0.0.4:4534"
+    check parseCliArgs(@["daemon", "work", "--listen", "10.0.0.4:4534"]).listen == "10.0.0.4:4534"
+    check parseCliArgs(@["daemon", "work", "--listen=10.0.0.4:4534"]).listen == "10.0.0.4:4534"
+    check parseCliArgs(@["-l", "10.0.0.4:4534", "daemon", "work"]).listen == "10.0.0.4:4534"
+
+  test "port flag":
+    check parseCliArgs(@["-p", "4534", "daemon"]).port == 4534
+    check parseCliArgs(@["--port=9999", "daemon"]).port == 9999
+    expect(ValueError):
+      discard parseCliArgs(@["-p", "0", "daemon"])
+    expect(ValueError):
+      discard parseCliArgs(@["-p", "notanumber", "daemon"])
+
+  test "log flag variants":
+    check parseCliArgs(@["daemon", "--log"]).log
+    check parseCliArgs(@["daemon", "--log=true"]).log
+    check parseCliArgs(@["daemon", "--log=false"]).log == false
+    expect(ValueError):
+      discard parseCliArgs(@["daemon", "--log=maybe"])
+
+  test "unknown flag errors":
+    expect(ValueError):
+      discard parseCliArgs(@["daemon", "--frobnicate"])
+    expect(ValueError):
+      discard parseCliArgs(@["daemon", "-x"])
+
+  test "bare command owns the rest of argv":
+    check parseCliArgs(@["3code", "-r"]).sessions == @["3code", "-r"]
+    check parseCliArgs(@["sh", "-c", "echo hi"]).sessions == @["sh", "-c", "echo hi"]
+    let o = parseCliArgs(@["-l", "10.0.0.4:4534", "3code", "-r"])
+    check o.listen == "10.0.0.4:4534"
+    check o.sessions == @["3code", "-r"]
+    # With a command word, the command's flags still need `--`
+    expect(ValueError):
+      discard parseCliArgs(@["daemon", "3code", "-r"])
+
+  test "double dash stops option parsing":
+    # The sentinel is kept: main splits the session name from the command
+    # on it (an auto name can BE an existing command).
+    let o = parseCliArgs(@["daemon", "work", "--", "sh", "-c", "echo hi"])
+    check o.sessions == @["daemon", "work", "--", "sh", "-c", "echo hi"]
+    check not o.log and o.listen == ""
+    check parseCliArgs(@["--", "-l"]).sessions == @["--", "-l"]
+    check parseCliArgs(@["daemon", "-"]).sessions == @["daemon", "-"]
+
+  test "daemon re-exec shape keeps flags before the sentinel":
+    # What `new` execs: flags are options until `--`, positionals after
+    let o = parseCliArgs(@["daemon", "mpx", "-l", "10.0.0.4:4534", "--", "/bin/bash"])
+    check o.sessions == @["daemon", "mpx", "--", "/bin/bash"]
+    check o.listen == "10.0.0.4:4534"
+
+  test "missing value errors":
+    expect(ValueError):
+      discard parseCliArgs(@["daemon", "-l"])
+    expect(ValueError):
+      discard parseCliArgs(@["daemon", "--listen"])
+
+  test "listen validation errors":
+    expect(ValueError):
+      discard parseCliArgs(@["daemon", "-l", "no-port-here"])
+    expect(ValueError):
+      discard parseCliArgs(@["daemon", "-l", "host:0"])
+    expect(ValueError):
+      discard parseCliArgs(@["daemon", "-l", "10.0.0.4:notanumber"])
+
+  test "version and help":
+    check parseCliArgs(@["--version"]).version
+    check parseCliArgs(@["-v"]).version
+    check parseCliArgs(@["--help"]).help
+    check parseCliArgs(@["-h"]).help
+    expect(ValueError):
+      discard parseCliArgs(@["--version=false"])
+
+  test "toConfig merges listen and port":
+    check toConfig(parseCliArgs(@["-l", "10.0.0.4:4534"])).listen == "10.0.0.4:4534"
+    check toConfig(parseCliArgs(@["-p", "4534"])).listen == "0.0.0.0:4534"
+    check toConfig(parseCliArgs(@["-l", "10.0.0.4:9000", "-p", "4534"])).listen == "10.0.0.4:4534"
+    check toConfig(parseCliArgs(@["--log"])).log
+
+suite "command resolution":
+  test "unambiguous prefixes":
+    check matchModes("d") == @["daemon"]
+    check matchModes("da") == @["daemon"]
+    check matchModes("a") == @["attach"]
+    check matchModes("at") == @["attach"]
+    check matchModes("n") == @["new"]
+    check matchModes("ne") == @["new"]
+    check matchModes("l") == @["ls"]
+    check matchModes("k") == @["kill"]
+    check matchModes("ki") == @["kill"]
+
+  test "full names resolve to themselves":
+    for m in ["daemon", "attach", "new", "ls", "kill"]:
+      check matchModes(m) == @[m]
+
+  test "no match means the word is a new-argument, not a command":
+    check matchModes("htop").len == 0
+    check matchModes("work").len == 0
+    check matchModes("list").len == 0
+
+  test "empty prefix is ambiguous":
+    check matchModes("").len == 5
+
+suite "config":
+  test "parseListen splits host and port":
+    let (ip, port) = parseListen("10.0.0.4:4534")
+    check ip.address_v4 == [byte 10, 0, 0, 4]
+    check port == 4534
+
+  test "parseListen rejects malformed values":
+    expect(ValueError):
+      discard parseListen("no-port-here")
+    expect(ValueError):
+      discard parseListen(":4534")
+    expect(ValueError):
+      discard parseListen("10.0.0.4:0")
+    expect(ValueError):
+      discard parseListen("10.0.0.4:65536")
+
+suite "resolveSession":
+  setup:
+    let dir = tempTestDir("sessions")
+    removeDir(dir)
+    createDir(dir / "mpx")
+    when defined(windows):
+      let realTemp = getEnv("TEMP")
+      putEnv("TEMP", dir)
+    else:
+      let realRuntime = getEnv("XDG_RUNTIME_DIR")
+      putEnv("XDG_RUNTIME_DIR", dir)
+    let realCwd = getCurrentDir()
+    let realHome = getEnv("HOME")
+    let realUserProfile = getEnv("USERPROFILE")
+    putEnv("HOME", "/nonexistent_home")
+    when defined(windows):
+      putEnv("USERPROFILE", "/nonexistent_home")
+    setCurrentDir(dir)
+    let base = lastPathPart(dir)
+
+  teardown:
+    setCurrentDir(realCwd)
+    putEnv("HOME", realHome)
+    when defined(windows):
+      putEnv("USERPROFILE", realUserProfile)
+      putEnv("TEMP", realTemp)
+    else:
+      putEnv("XDG_RUNTIME_DIR", realRuntime)
+    removeDir(dir)
+
+  test "empty name defaults to cwd basename":
+    check resolveSession("") == base
+
+  test "counter deconflicts":
+    check resolveSession("") == base
+    writeFile(dir / "mpx" / (base & EndpointExt), "")
+    check resolveSession("") == (base & "0")
+    writeFile(dir / "mpx" / ((base & "0") & EndpointExt), "")
+    check resolveSession("") == (base & "1")
+
+  test "unrelated session does not affect numbering":
+    writeFile(dir / "mpx" / ("foo" & EndpointExt), "")
+    check resolveSession("") == base
+
+  test "homedir defaults to ~":
+    let fakeHome = getTempDir() / ("mpx_test_home_" & $getCurrentProcessId())
+    removeDir(fakeHome)
+    createDir(fakeHome)
+    try:
+      setCurrentDir(fakeHome)
+      putEnv("HOME", fakeHome)
+      when defined(windows):
+        putEnv("USERPROFILE", fakeHome)
+      check defaultName() == "~"
+    finally:
+      setCurrentDir(dir)
+      removeDir(fakeHome)
+
+suite "logging":
+  test "disabled by default":
+    let dir = tempTestDir("log_off")
+    removeDir(dir)
+    let oldXdg = getEnv("XDG_DATA_HOME")
+    let oldLocalAppData = getEnv("LOCALAPPDATA")
+    putEnv("XDG_DATA_HOME", dir)
+    when defined(windows):
+      putEnv("LOCALAPPDATA", dir)
+    try:
+      let l = initLogger()
+      l.info "hello log"
+      l.close()
+      check not dirExists(dir / "mpx")
+    finally:
+      putEnv("XDG_DATA_HOME", oldXdg)
+      when defined(windows):
+        putEnv("LOCALAPPDATA", oldLocalAppData)
+      removeDir(dir)
+
+  test "enabled via initLogger(true)":
+    let dir = tempTestDir("log_on")
+    removeDir(dir)
+    let oldXdg = getEnv("XDG_DATA_HOME")
+    let oldLocalAppData = getEnv("LOCALAPPDATA")
+    putEnv("XDG_DATA_HOME", dir)
+    when defined(windows):
+      putEnv("LOCALAPPDATA", dir)
+    try:
+      check logFilePath().startsWith(dir)
+      let l = initLogger(true)
+      l.info "hello log"
+      l.close()
+      check fileExists(l.path)
+      check l.path.startsWith(dir)
+      check "hello log" in readFile(l.path)
+    finally:
+      putEnv("XDG_DATA_HOME", oldXdg)
+      when defined(windows):
+        putEnv("LOCALAPPDATA", oldLocalAppData)
+      removeDir(dir)
+
+test "requireSession rejects empty":
+  expect(ValueError):
+    discard requireSession("")
+  check requireSession("x") == "x"
+
+test "isActive false for a missing session":
+  let dir = tempTestDir("isactive")
+  removeDir(dir)
+  createDir(dir)
+  when defined(windows):
+    let oldTemp = getEnv("TEMP")
+    putEnv("TEMP", dir)
+  else:
+    let oldRuntime = getEnv("XDG_RUNTIME_DIR")
+    putEnv("XDG_RUNTIME_DIR", dir)
+  let name = "missing_" & $getCurrentProcessId()
+  try:
+    check not isActive(name)
+  finally:
+    cleanSessionFiles(name)
+    when defined(windows):
+      putEnv("TEMP", oldTemp)
+    else:
+      putEnv("XDG_RUNTIME_DIR", oldRuntime)
+    removeDir(dir)
+
+test "suspend and resume frames round-trip":
+  var buf: seq[byte]
+  buf.add frameBytes(mkSuspend, [])
+  buf.add frameBytes(mkResume, [])
+  var kind: MsgKind
+  var payload: seq[byte]
+  check takeFrame(buf, kind, payload) and kind == mkSuspend and payload.len == 0
+  check takeFrame(buf, kind, payload) and kind == mkResume and payload.len == 0
+  check not takeFrame(buf, kind, payload)
+
+# Snapshot tests (now in ttty)
+test "renderAnsi empty":
+  let term = newTerminal(80, 24, 0)
+  let snap = term.grid.renderAnsi(80, 24)
+  check snap.startsWith("\x1b[2J\x1b[H")
+  check snap.endsWith("\x1b[0m")
+
+test "renderAnsi with content":
+  let term = newTerminal(80, 24, 0)
+  term.write("hello")
+  let snap = term.grid.renderAnsi(80, 24)
+  check "hello" in snap
+
+test "grid resize":
+  let term = newTerminal(80, 24, 0)
+  term.write("hello")
+  term.grid.resize(40, 10)
+  check term.grid.width == 40
+  check term.grid.height == 10
+  let snap = term.grid.renderAnsi(40, 10)
+  check "hello" in snap
