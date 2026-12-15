@@ -78,6 +78,21 @@ proc GetConsoleScreenBufferInfo*(
     lpConsoleScreenBufferInfo: ptr CONSOLE_SCREEN_BUFFER_INFO): WINBOOL {.
     stdcall, dynlib: kernel32, importc: "GetConsoleScreenBufferInfo".}
 
+# Console code pages (kernel32). These act on the console the process is
+# attached to, not on a handle: they return 0 / fail when there is none.
+
+proc GetConsoleCP*(): uint32 {.
+    stdcall, dynlib: kernel32, importc: "GetConsoleCP".}
+
+proc SetConsoleCP*(wCodePageID: uint32): WINBOOL {.
+    stdcall, dynlib: kernel32, importc: "SetConsoleCP".}
+
+proc GetConsoleOutputCP*(): uint32 {.
+    stdcall, dynlib: kernel32, importc: "GetConsoleOutputCP".}
+
+proc SetConsoleOutputCP*(wCodePageID: uint32): WINBOOL {.
+    stdcall, dynlib: kernel32, importc: "SetConsoleOutputCP".}
+
 # Events and threads (kernel32)
 
 proc CreateThread*(lpThreadAttributes: ptr SECURITY_ATTRIBUTES,
@@ -123,6 +138,9 @@ const
   # Console input mode bit winlean lacks: required for a program to turn
   # ENABLE_QUICK_EDIT_MODE/ENABLE_INSERT_MODE off (or on).
   ENABLE_EXTENDED_FLAGS* = 0x0080
+
+  # Code page for UTF-8 (as opposed to the console's OEM/ANSI default).
+  CP_UTF8* = 65001'u32
 
   # Winsock nonblocking ioctl command. _IOW('f',126,u_long) as winsock2.h
   # spells it: a truncated literal here fails with WSAEOPNOTSUPP and the

@@ -100,6 +100,12 @@ conhost re-renders it. mpx still never parses or rewrites anything itself,
 but the "your emulator talks directly to the shell" promise is a POSIX
 promise. Passthrough mode is possible future hardening.
 
+Console code pages: the client switches the console to UTF-8 (65001) for
+the lifetime of an attach and puts the previous input and output code
+pages back on detach, so non-ASCII output renders and non-ASCII typed
+input reaches the session program as UTF-8. The byte stream itself is
+unchanged.
+
 ## Options
 
 There is no config file. Everything is a command line flag, on any

@@ -554,6 +554,9 @@ else:
     var oldIn, oldOut: DWORD
     var modesSavedIn = false   # only a real console mode is ours to undo
     var modesSavedOut = false
+    var oldInCp, oldOutCp: uint32
+    var cpSavedIn = false      # likewise for the console code pages
+    var cpSavedOut = false
 
     try:
       sockEv = wsaCreateEvent()
@@ -648,6 +651,26 @@ else:
                      ENABLE_VIRTUAL_TERMINAL_PROCESSING
         discard setConsoleMode(hOut, rawOut)
         resetWin32Input(hOut)
+
+      # The byte stream is UTF-8: ConPTY emits it and the session's program
+      # reads and writes it. A console defaults to an OEM or ANSI code page
+      # (437, 850, 1252, ...), which renders UTF-8 output as mojibake and
+      # encodes typed non-ASCII as the wrong bytes, so point the console's
+      # input and output code pages at UTF-8 for the attach and put them
+      # back in the finally. Only a handle that answered getConsoleMode
+      # has a real console behind it; the stream itself is untouched.
+      if modesSavedIn:
+        let cp = GetConsoleCP()
+        if cp != 0:
+          oldInCp = cp
+          cpSavedIn = true
+          discard SetConsoleCP(CP_UTF8)
+      if modesSavedOut:
+        let cp = GetConsoleOutputCP()
+        if cp != 0:
+          oldOutCp = cp
+          cpSavedOut = true
+          discard SetConsoleOutputCP(CP_UTF8)
 
       # Our terminal size is the session's size: claim it, and follow the
       # local window with the poller for the life of the attach (the desk
@@ -782,6 +805,10 @@ else:
         discard setConsoleMode(hIn, oldIn)
       if modesSavedOut:
         discard setConsoleMode(hOut, oldOut)
+      if cpSavedIn:
+        discard SetConsoleCP(oldInCp)
+      if cpSavedOut:
+        discard SetConsoleOutputCP(oldOutCp)
       if resizeThread != Handle(0):
         discard closeHandle(resizeThread)
       if stdinThread != Handle(0):
