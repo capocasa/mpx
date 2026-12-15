@@ -301,6 +301,10 @@ else:
 
   proc stdinProc(param: pointer): DWORD {.stdcall, gcsafe.} =
     let w = cast[ptr StdinWatch](param)
+    var mode: DWORD
+    # Only a console read can succeed with zero bytes and still have a
+    # live input; every other handle at zero bytes is at its end.
+    let isConsole = getConsoleMode(w.hIn, addr mode) != 0
     while not w.eof.load(moRelaxed):
       var slot = -1
       while slot < 0:
@@ -314,7 +318,21 @@ else:
           sleep(1)  # both slots full: the loop drains them
       var n: int32
       if readFile(w.hIn, addr w.bufs[slot][0], StdinBufCap.int32,
-                  addr n, nil) == 0 or n <= 0:
+                  addr n, nil) == 0:
+        # The input is gone: a closed pipe (ERROR_BROKEN_PIPE, or the
+        # pipe being closed), a file at its end (ERROR_HANDLE_EOF). Any
+        # failure means nothing more can arrive.
+        w.eof.store(true, moRelaxed)
+        discard setEvent(w.ev)
+        return 0
+      if n <= 0:
+        if isConsole:
+          # A console reports a non-character input event (focus, a
+          # selection, a key with no character) as a successful read of
+          # zero bytes. The console is alive: pause briefly and read
+          # again rather than mistaking it for EOF and detaching.
+          sleep(10)
+          continue
         w.eof.store(true, moRelaxed)
         discard setEvent(w.ev)
         return 0
@@ -330,7 +348,19 @@ else:
       result.w = info.srWindow.Right.int - info.srWindow.Left.int + 1
       result.h = info.srWindow.Bottom.int - info.srWindow.Top.int + 1
 
-  proc consoleWrite(hOut: Handle, payload: openArray[byte]): bool =
+  proc resetWin32Input(hOut: Handle) =
+    ## The ConPTY child's startup output asks its terminal for Win32 input
+    ## mode (DECSET 9001), and the console this client writes to is that
+    ## terminal. This client forwards the plain VT input a posix terminal
+    ## sends, where a lone BEL is a lone detach key and keys arrive as
+    ## escape sequences, so turn the mode back off. Harmless on a console
+    ## that never turned it on.
+    let seq = "\x1b[?9001l"
+    var written: int32
+    discard writeFile(hOut, unsafeAddr seq[0], seq.len.int32, addr written, nil)
+
+  proc consoleWrite(hOut: Handle, payload: openArray[byte],
+                    consoleOut: bool): bool =
     ## A console write can take a prefix of the buffer, so push the whole
     ## frame, advancing by what the console really took: a truncated
     ## write would drop bytes out of an ordered stream. Zero or an error
@@ -344,6 +374,9 @@ else:
           written <= 0:
         return false
       off += written.int
+    if consoleOut:
+      # the frame may have carried ConPTY's startup 9001h
+      resetWin32Input(hOut)
     true
 
   proc resizeProc(param: pointer): DWORD {.stdcall, gcsafe.} =
@@ -519,7 +552,8 @@ else:
     var resizeThread = Handle(0)
     var stdinThread = Handle(0)
     var oldIn, oldOut: DWORD
-    var modesSaved = false  # the raw modes are ours to undo from here on
+    var modesSavedIn = false   # only a real console mode is ours to undo
+    var modesSavedOut = false
 
     try:
       sockEv = wsaCreateEvent()
@@ -586,18 +620,34 @@ else:
           if select(0, nil, addr wr, nil, addr tv) <= 0:
             break
 
-      # Save console state, then raw VT input: line editing, echo, and
-      # signal processing off, VT sequences on, so keys arrive as the same
-      # escape sequences a posix terminal sends. VT processing on output is
-      # best effort; a console without it just renders the stream ugly.
-      discard getConsoleMode(hIn, addr oldIn)
-      discard getConsoleMode(hOut, addr oldOut)
-      modesSaved = true
-      var rawIn = oldIn and not (ENABLE_LINE_INPUT or ENABLE_ECHO_INPUT or
-                                 ENABLE_PROCESSED_INPUT)
-      rawIn = rawIn or ENABLE_VIRTUAL_TERMINAL_INPUT
-      discard setConsoleMode(hIn, rawIn)
-      discard setConsoleMode(hOut, oldOut or ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+      # Save console state, then raw VT input: line editing, echo, signal
+      # processing, QuickEdit selection, mouse and window events off, VT
+      # sequences on, so keys arrive as the same escape sequences a posix
+      # terminal sends and a selection cannot freeze output. The
+      # extended-flags bit is what lets a program change QuickEdit at all.
+      # Output keeps processed and wrap-at-eol and adds VT rendering, best
+      # effort: a console without VT just renders the stream ugly. A
+      # handle that is not a console (a pipe, a file) has no mode to set or
+      # restore, so it is left alone.
+      var mode: DWORD
+      if getConsoleMode(hIn, addr mode) != 0:
+        oldIn = mode
+        modesSavedIn = true
+        var rawIn = mode and not (ENABLE_LINE_INPUT or ENABLE_ECHO_INPUT or
+                                  ENABLE_PROCESSED_INPUT or
+                                  ENABLE_QUICK_EDIT_MODE or
+                                  ENABLE_MOUSE_INPUT or ENABLE_WINDOW_INPUT or
+                                  ENABLE_INSERT_MODE)
+        rawIn = rawIn or ENABLE_EXTENDED_FLAGS or ENABLE_VIRTUAL_TERMINAL_INPUT
+        discard setConsoleMode(hIn, rawIn)
+      if getConsoleMode(hOut, addr mode) != 0:
+        oldOut = mode
+        modesSavedOut = true
+        let rawOut = (mode and (ENABLE_PROCESSED_OUTPUT or
+                                ENABLE_WRAP_AT_EOL_OUTPUT)) or
+                     ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        discard setConsoleMode(hOut, rawOut)
+        resetWin32Input(hOut)
 
       # Our terminal size is the session's size: claim it, and follow the
       # local window with the poller for the life of the attach (the desk
@@ -643,7 +693,8 @@ else:
           while running and takeFrame(inbuf, kind, payload):
             case kind
             of mkOutput:
-              if payload.len > 0 and not consoleWrite(hOut, payload):
+              if payload.len > 0 and
+                  not consoleWrite(hOut, payload, modesSavedOut):
                 running = false  # console gone: session ended
             else:
               discard  # another client resized; we just follow the pty
@@ -727,8 +778,9 @@ else:
       watch.stop.store(true, moRelease)
       if resizeThread != Handle(0):
         discard waitForSingleObject(resizeThread, 1000)
-      if modesSaved:
+      if modesSavedIn:
         discard setConsoleMode(hIn, oldIn)
+      if modesSavedOut:
         discard setConsoleMode(hOut, oldOut)
       if resizeThread != Handle(0):
         discard closeHandle(resizeThread)

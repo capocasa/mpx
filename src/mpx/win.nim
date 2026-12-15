@@ -120,6 +120,10 @@ const
   ERROR_BROKEN_PIPE* = 109'i32
   ERROR_NO_DATA* = 232'i32
 
+  # Console input mode bit winlean lacks: required for a program to turn
+  # ENABLE_QUICK_EDIT_MODE/ENABLE_INSERT_MODE off (or on).
+  ENABLE_EXTENDED_FLAGS* = 0x0080
+
   # Winsock nonblocking ioctl command. _IOW('f',126,u_long) as winsock2.h
   # spells it: a truncated literal here fails with WSAEOPNOTSUPP and the
   # socket stays blocking.
