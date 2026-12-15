@@ -13,6 +13,7 @@ import ttty/[terminal, grid]
 when defined(windows):
   from mpx/win import initWinsock
   import mpx/pty  # quoteArg lives in the Windows branch
+  import std/times  # the Windows log path test pins the year in the name
 
 when defined(windows):
   # isActive and the session probes use Winsock; WSAStartup must run
@@ -480,6 +481,49 @@ suite "logging":
       when defined(windows):
         putEnv("LOCALAPPDATA", oldLocalAppData)
       removeDir(dir)
+
+  when defined(windows):
+    test "windows log file is LOCALAPPDATA/mpx/mpx-YYYY.log":
+      let dir = tempTestDir("log_locallow")
+      removeDir(dir)
+      let oldLocal = getEnv("LOCALAPPDATA")
+      let oldAppData = getEnv("APPDATA")
+      let oldHome = getEnv("USERPROFILE")
+      putEnv("LOCALAPPDATA", dir)
+      try:
+        let expected = dir / "mpx" / ("mpx-" & now().format("yyyy") & ".log")
+        check logFilePath() == expected
+        let l = initLogger(true)
+        l.info "hello windows log"
+        l.close()
+        check l.path == expected
+        check fileExists(expected)
+        check "hello windows log" in readFile(expected)
+      finally:
+        putEnv("LOCALAPPDATA", oldLocal)
+        putEnv("APPDATA", oldAppData)
+        putEnv("USERPROFILE", oldHome)
+        removeDir(dir)
+
+    test "windows log path falls back to APPDATA then home":
+      let dir = tempTestDir("log_fallback")
+      removeDir(dir)
+      let oldLocal = getEnv("LOCALAPPDATA")
+      let oldAppData = getEnv("APPDATA")
+      let oldHome = getEnv("USERPROFILE")
+      try:
+        putEnv("LOCALAPPDATA", "")
+        putEnv("APPDATA", dir)
+        check logFilePath().startsWith(dir / "mpx")
+        putEnv("APPDATA", "")
+        putEnv("USERPROFILE", dir)
+        check logFilePath() == dir / "AppData" / "Local" / "mpx" /
+                                ("mpx-" & now().format("yyyy") & ".log")
+      finally:
+        putEnv("LOCALAPPDATA", oldLocal)
+        putEnv("APPDATA", oldAppData)
+        putEnv("USERPROFILE", oldHome)
+        removeDir(dir)
 
 test "requireSession rejects empty and invalid":
   expect(ValueError):

@@ -6,7 +6,8 @@
 ##                            takes it, the next session the next free port
 ##                            above it, and so on)
 ##   -p, --port port          TCP base port, overrides the port in --listen
-##       --log                append to $XDG_DATA_HOME/mpx/mpx-YYYY.log
+##       --log                append to the platform data dir, mpx/mpx-YYYY.log
+##                            (%LOCALAPPDATA% on Windows, $XDG_DATA_HOME on POSIX)
 ##
 ## Older versions also read `~/.config/mpx/config`; that file is ignored
 ## now, its loader is kept commented out below.

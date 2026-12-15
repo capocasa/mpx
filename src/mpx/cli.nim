@@ -24,10 +24,16 @@ const
   # Command words, matched by unambiguous prefix in main
   Modes* = ["daemon", "attach", "new", "ls", "kill"]
 
+  # Where --log writes: a Windows data dir on Windows, XDG on POSIX.
+  LogPathDocs = when defined(windows):
+      "%LOCALAPPDATA%\\mpx\\mpx-YYYY.log"
+    else:
+      "$XDG_DATA_HOME/mpx/mpx-YYYY.log (or ~/.local/share/mpx/...)"
+
   FlagDocs* = [
     ("  -l, --listen <host:port>", "also listen on TCP; base port: each session takes the next free one"),
     ("  -p, --port <port>", "TCP base port, overrides the port in --listen"),
-    ("      --log", "append to $XDG_DATA_HOME/mpx/mpx-YYYY.log"),
+    ("      --log", "append to " & LogPathDocs),
     ("  -v, --version", "show version"),
     ("  -h, --help", "show this help"),
   ]

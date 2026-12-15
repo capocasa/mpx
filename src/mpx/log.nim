@@ -1,7 +1,8 @@
 ## Logging for mpx.
 ##
 ## Off by default. Enable with `log = true` in the config file: appends to
-## `$XDG_DATA_HOME/mpx/mpx-YYYY.log` (or `~/.local/share/mpx/...`).
+## `%LOCALAPPDATA%\mpx\mpx-YYYY.log` on Windows and
+## `$XDG_DATA_HOME/mpx/mpx-YYYY.log` (or `~/.local/share/mpx/...`) elsewhere.
 
 import std/[os, times]
 
@@ -11,7 +12,15 @@ type
     path*: string
 
 proc logFilePath*(): string =
-  let base = getEnv("XDG_DATA_HOME", getHomeDir() / ".local" / "share")
+  var base: string
+  when defined(windows):
+    base = getEnv("LOCALAPPDATA")
+    if base.len == 0:
+      base = getEnv("APPDATA")
+    if base.len == 0:
+      base = getHomeDir() / "AppData" / "Local"
+  else:
+    base = getEnv("XDG_DATA_HOME", getHomeDir() / ".local" / "share")
   base / "mpx" / "mpx-" & now().format("yyyy") & ".log"
 
 proc initLogger*(enabled = false): Logger =

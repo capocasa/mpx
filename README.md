@@ -110,6 +110,12 @@ conhost re-renders it. mpx still never parses or rewrites anything itself,
 but the "your emulator talks directly to the shell" promise is a POSIX
 promise. Passthrough mode is possible future hardening.
 
+Logging follows the platform data dir: `--log` appends to
+`%LOCALAPPDATA%\mpx\mpx-YYYY.log`, falling back to
+`%APPDATA%\mpx\mpx-YYYY.log` and then `~/AppData/Local/mpx/mpx-YYYY.log`
+when those variables are unset. POSIX keeps
+`$XDG_DATA_HOME/mpx/mpx-YYYY.log` (or `~/.local/share/mpx/mpx-YYYY.log`).
+
 Console code pages: the client switches the console to UTF-8 (65001) for
 the lifetime of an attach and puts the previous input and output code
 pages back on detach, so non-ASCII output renders and non-ASCII typed
@@ -130,7 +136,9 @@ mpx -l 10.0.0.4:4534 daemon work   # same as: mpx daemon work -l 10.0.0.4:4534
   (first session 4534, second 4535, ...). Clients scan up from the base
   port and pick their session by name.
 - `-p, --port port` TCP base port, overrides the port in `--listen`
-- `--log` appends to `$XDG_DATA_HOME/mpx/mpx-YYYY.log`
+- `--log` appends to `$XDG_DATA_HOME/mpx/mpx-YYYY.log` on POSIX and
+  `%LOCALAPPDATA%\mpx\mpx-YYYY.log` on Windows (falling back to
+  `%APPDATA%\mpx\mpx-YYYY.log`, then `~/AppData/Local/mpx/mpx-YYYY.log`)
 - `-v, --version`, `-h, --help`
 - `--` ends option parsing; everything after it belongs to the session's
   command: `mpx new work -- sh -c 'tmux new'` passes the `-c` to sh, not mpx
