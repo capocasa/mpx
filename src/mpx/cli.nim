@@ -30,8 +30,15 @@ const
     else:
       "$XDG_DATA_HOME/mpx/mpx-YYYY.log (or ~/.local/share/mpx/...)"
 
+  # On Windows the daemon is on loopback TCP already, so -l moves the
+  # listener rather than turning TCP on.
+  ListenDocs = when defined(windows):
+      "listen on TCP (default 127.0.0.1:4534); base port: each session takes the next free one"
+    else:
+      "also listen on TCP; base port: each session takes the next free one"
+
   FlagDocs* = [
-    ("  -l, --listen <host:port>", "also listen on TCP; base port: each session takes the next free one"),
+    ("  -l, --listen <host:port>", ListenDocs),
     ("  -p, --port <port>", "TCP base port, overrides the port in --listen"),
     ("      --log", "append to " & LogPathDocs),
     ("  -v, --version", "show version"),

@@ -15,9 +15,10 @@ Usage:
   mpx [options] daemon [session] [cmd]  # start daemon in foreground (name defaults to dir basename, ~ in homedir)
   mpx [options] attach [session]       # attach to a session (default: oldest)
   mpx ls                               # list sessions
-  mpx kill <session>                   # kill daemon and remove socket
+  mpx kill <session>                   # kill the daemon and remove its session files
 
 Any unambiguous command prefix works: mpx d, mpx at, mpx ne, mpx l, mpx ki.
+Ctrl-G detaches. `--` ends option parsing; the rest belongs to the command.
 
 Options:
 """
