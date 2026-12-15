@@ -330,6 +330,22 @@ else:
       result.w = info.srWindow.Right.int - info.srWindow.Left.int + 1
       result.h = info.srWindow.Bottom.int - info.srWindow.Top.int + 1
 
+  proc consoleWrite(hOut: Handle, payload: openArray[byte]): bool =
+    ## A console write can take a prefix of the buffer, so push the whole
+    ## frame, advancing by what the console really took: a truncated
+    ## write would drop bytes out of an ordered stream. Zero or an error
+    ## means the console is gone, which ends the session like a closed
+    ## socket.
+    var off = 0
+    while off < payload.len:
+      var written: int32
+      if writeFile(hOut, unsafeAddr payload[off],
+                   int32(payload.len - off), addr written, nil) == 0 or
+          written <= 0:
+        return false
+      off += written.int
+    true
+
   proc resizeProc(param: pointer): DWORD {.stdcall, gcsafe.} =
     # Windows has no SIGWINCH: poll the screen buffer size and poke the
     # event when it moves. 250ms is well under what a person notices in
@@ -616,10 +632,8 @@ else:
         while running and takeFrame(inbuf, kind, payload):
           case kind
           of mkOutput:
-            if payload.len > 0:
-              var written: int32
-              discard writeFile(hOut, unsafeAddr payload[0],
-                                payload.len.int32, addr written, nil)
+            if payload.len > 0 and not consoleWrite(hOut, payload):
+              running = false  # console gone: session ended
           else:
             discard  # another client resized; we just follow the pty
       except IOError:
