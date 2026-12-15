@@ -98,6 +98,10 @@ proc main() =
         cmd = rest[dd + 1]
         cmdArgs = rest[(dd + 2) ..^ 1]
         directCmd = true
+      else:
+        cmd = defaultShell()
+        cmdArgs = @[]
+        directCmd = false
     else:
       # Disambiguate: one argument that is an existing command is the
       # command, not a session name. `mpx new htop` runs htop in an
@@ -166,9 +170,9 @@ proc main() =
       # `--` pins the name: the auto name can BE an existing command,
       # and the daemon re-guessing name-vs-command runs mpx in the pty.
       # Flags ride before it: after `--` everything is a positional.
-      # A shell session re-execs bare: a materialized default shell after
-      # `--` reads back as a command session, and Ctrl-Z would stop mpx
-      # itself instead of the shell's job.
+      # A shell session ends at `--` with nothing after it: a materialized
+      # default shell would read back as a command session, and Ctrl-Z
+      # would stop mpx itself instead of the shell's job.
       var args = @[exe, "daemon", sessionName]
       if cfg.listen.len > 0:
         args.add(["-l", cfg.listen])
@@ -176,8 +180,8 @@ proc main() =
         args.add(["-p", $opts.port])
       if opts.log:
         args.add("--log")
+      args.add("--")
       if directCmd:
-        args.add("--")
         args.add(cmd)
         args.add(cmdArgs)
       when defined(windows):
