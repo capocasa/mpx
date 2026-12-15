@@ -11,7 +11,8 @@ import std/[unittest, os, strutils]
 import mpx/[protocol, session, log, config, cli, runtime]
 import ttty/[terminal, grid]
 when defined(windows):
-  from mpx/win import initWinsock
+  from mpx/win import initWinsock, windowsBuild, conPtyAvailable,
+    ConPtyMinBuild, PassthroughMinBuild, PSEUDOCONSOLE_PASSTHROUGH_MODE
   import mpx/pty  # quoteArg lives in the Windows branch
   import std/times  # the Windows log path test pins the year in the name
 
@@ -524,6 +525,15 @@ suite "logging":
         putEnv("APPDATA", oldAppData)
         putEnv("USERPROFILE", oldHome)
         removeDir(dir)
+
+when defined(windows):
+  suite "windows capabilities":
+    test "build query reaches the ConPTY floor":
+      let build = windowsBuild()
+      check build >= ConPtyMinBuild
+      check conPtyAvailable()
+      check PSEUDOCONSOLE_PASSTHROUGH_MODE == 8'i32
+      check PassthroughMinBuild >= ConPtyMinBuild
 
 test "requireSession rejects empty and invalid":
   expect(ValueError):

@@ -243,6 +243,19 @@ else:
     size.x = width.SHORT
     size.y = height.SHORT
 
+    # The ConPTY floor is checked before anything is spawned so a host
+    # below Windows 10 1809 gets the requirement instead of a missing
+    # symbol failure.
+    let build = windowsBuild()
+    if (build > 0 and build < ConPtyMinBuild) or not conPtyAvailable():
+      var msg = "mpx requires Windows 10 version 1809 (build 17763) or " &
+        "later for ConPTY"
+      if build > 0:
+        msg.add("; this system is build " & $build)
+      if not conPtyAvailable():
+        msg.add(" (CreatePseudoConsole is not available)")
+      raise newException(OSError, msg)
+
     # Job object with kill-on-close, made before anything else so the
     # child can be born into it. A daemon that dies hard
     # (TerminateProcess, taskkill, a crash) still takes the program and
@@ -274,8 +287,20 @@ else:
       discard closeHandle(hJob)
       raise newException(OSError, "CreatePipe failed: " & $getLastError())
 
+    # Windows 11 22000+ accepts PSEUDOCONSOLE_PASSTHROUGH_MODE, asking
+    # conhost to forward the child's VT stream without re-rendering it.
+    # Older builds predate the flag, so they keep flags 0.
+    let ptyFlags = block:
+      if build >= PassthroughMinBuild: PSEUDOCONSOLE_PASSTHROUGH_MODE
+      else: 0'i32
     var hpc: HPCON
-    let hr = CreatePseudoConsole(size, inRead, outWrite, 0, addr hpc)
+    var hr = CreatePseudoConsole(size, inRead, outWrite, ptyFlags, addr hpc)
+    if hr != 0 and ptyFlags != 0:
+      # conhost refused the flag: a default pseudoconsole still beats no
+      # session. A failed CreatePseudoConsole leaves the handles the
+      # caller passed in open (the closes below run on both outcomes),
+      # so the retry reuses the same pipes.
+      hr = CreatePseudoConsole(size, inRead, outWrite, 0, addr hpc)
     discard closeHandle(inRead)
     discard closeHandle(outWrite)
     if hr != 0:

@@ -2,14 +2,18 @@
 # procs: they import this one and get std/winlean's basics re-exported
 # (including its camelCase console/event/winsock pieces) alongside the
 # ConPTY, startup-attribute, screen-buffer, thread and ioctlsocket pieces
-# winlean lacks. Dynlib procs bind lazily, so a binary still starts on
-# Windows 10 pre-1809 and fails only where ConPTY is actually used.
+# winlean lacks. The ConPTY trio is resolved with GetProcAddress at first
+# use rather than through {.dynlib.}: Nim resolves those imports when the
+# module loads and quits with "could not import: CreatePseudoConsole" on
+# Windows 10 pre-1809, before mpx can report the version requirement.
 
 import std/winlean
+from std/dynlib import LibHandle, loadLib, symAddr
 export winlean
 
 const
   kernel32 = "kernel32"
+  ntdll = "ntdll"
   ws2_32 = "ws2_32"
 
 type
@@ -67,20 +71,89 @@ type
     PeakProcessMemoryUsed*: uint
     PeakJobMemoryUsed*: uint
 
-# ConPTY (kernel32, Windows 10 1809+)
+  # RTL_OSVERSIONINFOW (winternl.h). RtlGetVersion reports the real kernel
+  # version; GetVersionEx answers with the version the process manifest
+  # claims to target.
+  RTL_OSVERSIONINFOW* = object
+    dwOSVersionInfoSize*: DWORD
+    dwMajorVersion*: DWORD
+    dwMinorVersion*: DWORD
+    dwBuildNumber*: DWORD
+    dwPlatformId*: DWORD
+    szCSDVersion*: array[128, uint16]
+
+proc RtlGetVersion*(lpVersionInformation: ptr RTL_OSVERSIONINFOW): int32 {.
+  stdcall, dynlib: ntdll, importc: "RtlGetVersion".}
+
+proc windowsBuild*(): int =
+  ## Real OS build number, 0 when the query fails.
+  var info: RTL_OSVERSIONINFOW
+  info.dwOSVersionInfoSize = DWORD(sizeof(info))
+  if RtlGetVersion(addr info) == 0:
+    result = info.dwBuildNumber.int
+
+const
+  # ConPTY shipped in Windows 10 version 1809 (build 17763).
+  ConPtyMinBuild* = 17763
+  # PSEUDOCONSOLE_PASSTHROUGH_MODE asks conhost to forward the child's VT
+  # stream instead of re-rendering it into its own screen buffer. Windows
+  # 11 21H2 (build 22000) and later accept the flag, though conhost only
+  # acts on it on some builds (25H2 takes it and still re-renders).
+  PassthroughMinBuild* = 22000
+  PSEUDOCONSOLE_PASSTHROUGH_MODE* = 0x00000008'i32
+
+# ConPTY (kernel32, Windows 10 1809+), resolved at runtime.
+
+type
+  CreatePseudoConsoleProc = proc(size: COORD, hInput, hOutput: Handle,
+                                 dwFlags: DWORD, phPC: ptr HPCON): int32 {.stdcall.}
+  ResizePseudoConsoleProc = proc(hPC: HPCON, size: COORD): int32 {.stdcall.}
+  ClosePseudoConsoleProc = proc(hPC: HPCON) {.stdcall.}
+
+var
+  # kernel32 is mapped for the process lifetime, so the resolved code
+  # addresses stay valid without a LoadLibrary reference to release.
+  conPtyModule: LibHandle = nil
+  createPseudoConsoleCode: pointer = nil
+  resizePseudoConsoleCode: pointer = nil
+  closePseudoConsoleCode: pointer = nil
+  conPtyProbed = false
+
+proc probeConPty() =
+  if conPtyProbed:
+    return
+  conPtyProbed = true
+  conPtyModule = loadLib("kernel32.dll")
+  if conPtyModule == nil:
+    return
+  createPseudoConsoleCode = symAddr(conPtyModule, "CreatePseudoConsole")
+  resizePseudoConsoleCode = symAddr(conPtyModule, "ResizePseudoConsole")
+  closePseudoConsoleCode = symAddr(conPtyModule, "ClosePseudoConsole")
+
+proc conPtyAvailable*(): bool =
+  ## True when kernel32 exports the ConPTY trio, i.e. Windows 10 1809+.
+  probeConPty()
+  createPseudoConsoleCode != nil and resizePseudoConsoleCode != nil and
+    closePseudoConsoleCode != nil
 
 proc CreatePseudoConsole*(size: COORD, hInput, hOutput: Handle,
-                          dwFlags: DWORD, phPC: ptr HPCON): int32 {.
-                          stdcall, dynlib: kernel32,
-                          importc: "CreatePseudoConsole".}
+                          dwFlags: DWORD, phPC: ptr HPCON): int32 =
+  probeConPty()
+  if createPseudoConsoleCode == nil:
+    raise newException(OSError, "ConPTY is not available on this system")
+  result = cast[CreatePseudoConsoleProc](createPseudoConsoleCode)(
+    size, hInput, hOutput, dwFlags, phPC)
 
-proc ResizePseudoConsole*(hPC: HPCON, size: COORD): int32 {.
-                          stdcall, dynlib: kernel32,
-                          importc: "ResizePseudoConsole".}
+proc ResizePseudoConsole*(hPC: HPCON, size: COORD): int32 =
+  probeConPty()
+  if resizePseudoConsoleCode == nil:
+    return cast[int32](0x80004005'u32)  # E_FAIL
+  result = cast[ResizePseudoConsoleProc](resizePseudoConsoleCode)(hPC, size)
 
-proc ClosePseudoConsole*(hPC: HPCON) {.
-                          stdcall, dynlib: kernel32,
-                          importc: "ClosePseudoConsole".}
+proc ClosePseudoConsole*(hPC: HPCON) =
+  probeConPty()
+  if closePseudoConsoleCode != nil:
+    cast[ClosePseudoConsoleProc](closePseudoConsoleCode)(hPC)
 
 # Process spawn (kernel32)
 

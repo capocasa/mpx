@@ -105,10 +105,16 @@ when given).
 Session names gate the port the same way `-l` gates remote access:
 convenience, not a boundary.
 
-One honest asterisk: on Windows the byte stream passes through ConPTY, and
-conhost re-renders it. mpx still never parses or rewrites anything itself,
+One honest asterisk: on Windows the byte stream passes through ConPTY. On
+Windows 11 build 22000 and later mpx requests passthrough mode
+(`PSEUDOCONSOLE_PASSTHROUGH_MODE`), asking conhost to forward the
+program's VT stream without re-rendering it. Conhost only acts on the
+request on some builds: Windows 11 25H2 (build 26200) accepts the flag
+and still re-renders. Older builds never get the flag, and a build that
+rejects it gets a second try with flags 0, so the default ConPTY path is
+always the fallback. mpx still never parses or rewrites anything itself,
 but the "your emulator talks directly to the shell" promise is a POSIX
-promise. Passthrough mode is possible future hardening.
+promise.
 
 Logging follows the platform data dir: `--log` appends to
 `%LOCALAPPDATA%\mpx\mpx-YYYY.log`, falling back to
