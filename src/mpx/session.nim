@@ -98,13 +98,43 @@ proc defaultName*(): string =
   base
 
 when defined(windows):
-  proc daemonPort*(sessionName: string): int =
-    ## Loopback TCP port recorded by the daemon in its .port file, or 0
-    ## when absent or unparseable.
+  proc daemonEndpoint*(sessionName: string): tuple[host: string, port: int] =
+    ## Host and TCP port recorded by the daemon in its .port file, or
+    ## ("", 0) when absent or unparseable. Current daemons write
+    ## `host:port`; a legacy file holding a bare port named a loopback
+    ## listener.
+    var text: string
     try:
-      parseInt(readFile(socketPath(sessionName)).strip)
+      text = readFile(socketPath(sessionName)).strip
     except CatchableError:
-      0
+      return ("", 0)
+    if text.len == 0:
+      return ("", 0)
+    var host = "127.0.0.1"
+    var portStr = text
+    let colon = text.rfind(':')
+    if colon >= 0:
+      host = text[0 ..< colon]
+      portStr = text[colon + 1 ..^ 1]
+    if host.len == 0:
+      return ("", 0)
+    try:
+      discard parseIpAddress(host)
+      let port = parseInt(portStr)
+      if port < 1 or port > 65535:
+        return ("", 0)
+      result = (host, port)
+    except ValueError:
+      return ("", 0)
+
+  proc localHost*(host: string): string =
+    ## Host to dial for an endpoint recorded on this machine: a wildcard
+    ## bind listens on every interface, and loopback always reaches it.
+    if host == "0.0.0.0": "127.0.0.1" else: host
+
+  proc daemonPort*(sessionName: string): int =
+    ## Port from daemonEndpoint, for callers that only need the port.
+    daemonEndpoint(sessionName).port
 
 proc isActive*(sessionName: string): bool =
   ## True if a daemon is answering on the session endpoint.
@@ -114,11 +144,11 @@ proc isActive*(sessionName: string): bool =
     # port can be re-claimed by a different session's daemon in the
     # base-port scan. Ask the daemon its name; only a matching answer
     # proves this session's daemon.
-    let port = daemonPort(sessionName)
-    if port <= 0 or port > 65535:
+    let (host, port) = daemonEndpoint(sessionName)
+    if port <= 0:
       return false
     try:
-      let fd = connectTcp(parseIpAddress("127.0.0.1"), port)
+      let fd = connectTcp(parseIpAddress(localHost(host)), port)
       defer: discard closeSocket(fd)
       setRecvTimeoutMs(fd, 500)
       if not sendMsg(fd, mkIdent):

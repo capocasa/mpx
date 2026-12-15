@@ -510,6 +510,38 @@ test "isActive false for a missing session":
       putEnv("XDG_RUNTIME_DIR", oldRuntime)
     removeDir(dir)
 
+when defined(windows):
+  test "daemonEndpoint reads host:port and legacy plain ports":
+    let dir = tempTestDir("endpoint")
+    removeDir(dir)
+    createDir(dir)
+    let oldTemp = getEnv("TEMP")
+    putEnv("TEMP", dir)
+    let name = "ep_" & $getCurrentProcessId()
+    try:
+      let path = socketPath(name)
+      writeFile(path, "10.0.0.5:4534")
+      check daemonEndpoint(name) == ("10.0.0.5", 4534)
+      check daemonPort(name) == 4534
+      writeFile(path, "0.0.0.0:4535\n")
+      check daemonEndpoint(name) == ("0.0.0.0", 4535)
+      check localHost("0.0.0.0") == "127.0.0.1"
+      check localHost("10.0.0.5") == "10.0.0.5"
+      writeFile(path, "4534")  # legacy plain-integer file
+      check daemonEndpoint(name) == ("127.0.0.1", 4534)
+      writeFile(path, "garbage")
+      check daemonEndpoint(name) == ("", 0)
+      writeFile(path, "127.0.0.1:0")
+      check daemonEndpoint(name) == ("", 0)
+      writeFile(path, "not-an-ip:4534")
+      check daemonEndpoint(name) == ("", 0)
+      removeFile(path)
+      check daemonEndpoint(name) == ("", 0)
+    finally:
+      cleanSessionFiles(name)
+      putEnv("TEMP", oldTemp)
+      removeDir(dir)
+
 test "suspend and resume frames round-trip":
   var buf: seq[byte]
   buf.add frameBytes(mkSuspend, [])

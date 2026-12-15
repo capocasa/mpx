@@ -89,7 +89,9 @@ from `mpx ls`.
 Same commands, same Ctrl-G detach, on Windows 10 1809+ (the ConPTY floor).
 
 Under the hood the transport differs: no unix sockets, so each daemon
-listens on loopback TCP and records its port in `%TEMP%\mpx\<name>.port`.
+listens on TCP and records the address it bound as `host:port` in
+`%TEMP%\mpx\<name>.port` (`127.0.0.1:<port>` by default, the `-l` address
+when given).
 Session names gate the port the same way `-l` gates remote access:
 convenience, not a boundary.
 

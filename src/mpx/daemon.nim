@@ -1,5 +1,5 @@
 import std/[os, strutils, sequtils, atomics]
-from std/net import IpAddress
+from std/net import IpAddress, `$`
 when defined(windows):
   import mpx/win
 else:
@@ -449,7 +449,9 @@ when defined(windows):
     let (ip, basePort) = parseListen(
       if cfg.listen.len > 0: cfg.listen else: "127.0.0.1:4534")
     let (listenFd, port) = startTcpListener(ip, basePort)
-    writeFile(path, $port)
+    # Record the address actually bound, so a local probe reaches a
+    # daemon started with -l off loopback, not just a loopback one.
+    writeFile(path, $ip & ":" & $port)
     # Record the daemon pid next to the port file: kill targets the exact
     # process without /proc or toolhelp snapshot walking.
     writeFile(path.changeFileExt("pid"), $getCurrentProcessId())

@@ -349,19 +349,26 @@ else:
     0
 
   proc runClient*(sessionName: string, cfg: Config) =
-    # Connect through the daemon's recorded port: on Windows the .port
-    # file is the endpoint, there is no unix socket to try first. A
-    # daemon started with -l off loopback recorded the same port on its
-    # own address, which is the fallback when 127.0.0.1 refuses us.
-    let port = daemonPort(sessionName)
-    if port <= 0 or port > 65535:
+    # Connect through the daemon's recorded host and port: on Windows the
+    # .port file is the endpoint, there is no unix socket to try first. A
+    # daemon started with -l off loopback recorded the address it bound;
+    # loopback stays the fallback when that address does not answer.
+    let (host, port) = daemonEndpoint(sessionName)
+    if port <= 0:
       raise newException(OSError, "session not found: " & sessionName)
     var fd: SocketHandle
-    try:
-      fd = connectTcp(parseIpAddress("127.0.0.1"), port)
-    except OSError:
-      if cfg.listen.len == 0:
-        raise
+    var connected = false
+    var lastErr: ref OSError
+    for candidate in [localHost(host), "127.0.0.1"]:
+      try:
+        fd = connectTcp(parseIpAddress(candidate), port)
+        connected = true
+        break
+      except OSError as e:
+        lastErr = e
+    if not connected:
+      if cfg.listen.len == 0 or lastErr == nil:
+        raise lastErr
       let (ip, _) = parseListen(cfg.listen)
       fd = connectTcp(ip, port)
     # Every client arrives over TCP and must name the session, exactly
