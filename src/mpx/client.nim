@@ -37,6 +37,27 @@ when not defined(windows):
         [byte(ws.ws_col shr 8), byte(ws.ws_col and 0xff),
          byte(ws.ws_row shr 8), byte(ws.ws_row and 0xff)])
 
+  proc readStdin(fd: cint, buf: pointer, n: int): int =
+    ## A signal (SIGWINCH from a resize) can interrupt read: retry instead
+    ## of mistaking EINTR for stdin EOF and detaching on the spot.
+    while true:
+      result = posix.read(fd, buf, n)
+      if result == -1 and errno == EINTR:
+        continue
+      break
+
+  proc writeAll(fd: cint, p: pointer, n: int): bool =
+    var off = 0
+    while off < n:
+      let w = posix.write(fd, cast[pointer](cast[int](p) + off), n - off)
+      if w > 0:
+        inc off, w
+      elif w == -1 and errno == EINTR:
+        continue
+      else:
+        return false
+    true
+
   proc runClient*(sessionName: string, cfg: Config) =
     discard signal(SIGPIPE, SIG_IGN)  # a closed peer is an error, not death
     var directSession = false  # the session runs a bare command: Ctrl-Z is
@@ -155,7 +176,7 @@ when not defined(windows):
           if ev.fd == 0:
             # stdin -> daemon, through the detach keys
             var buf: array[4096, byte]
-            let n = posix.read(0, addr buf[0], buf.len)
+            let n = readStdin(0, addr buf[0], buf.len)
             if n > 0:
               # Ctrl-G (BEL) detaches; everything else reaches the program,
               # including Ctrl-D so shells and REPLs see EOF. Both act only
@@ -199,7 +220,9 @@ when not defined(windows):
               let (kind, payload) = recvMsg(fd)
               case kind
               of mkOutput:
-                discard posix.write(1, unsafeAddr payload[0], payload.len)
+                if payload.len > 0 and
+                    not writeAll(1, unsafeAddr payload[0], payload.len):
+                  running = false
               of mkResize:
                 # Another client resized; we just ignore
                 discard
@@ -212,7 +235,7 @@ when not defined(windows):
           var buf: array[4096, byte]
           let fl = fcntl(0, F_GETFL)
           discard fcntl(0, F_SETFL, fl or O_NONBLOCK)
-          let n = posix.read(0, addr buf[0], buf.len)
+          let n = readStdin(0, addr buf[0], buf.len)
           discard fcntl(0, F_SETFL, fl)
           if n > 0:
             discard sendMsg(fd, mkInput, buf[0..<n])

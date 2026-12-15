@@ -90,9 +90,12 @@ proc readFull*(fd: SocketHandle, buf: pointer, n: int): bool =
   var got = 0
   while got < n:
     let r = recv(fd, cast[pointer](cast[int](buf) + got), cint(n - got), 0)
-    if r <= 0:
+    if r > 0:
+      inc(got, r)
+    elif r < 0 and wasInterrupted():
+      continue  # SIGWINCH landing between select and recv must not end the attach
+    else:
       return false
-    inc(got, r)
   true
 
 proc takeFrame*(buf: var seq[byte], kind: var MsgKind,
