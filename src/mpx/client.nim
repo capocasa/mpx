@@ -288,7 +288,11 @@ else:
       hIn: Handle
       ev: Handle
       bufs: array[2, array[StdinBufCap, byte]]
-      lens: array[2, int]   # 0 means the slot is free for the reader
+      lens: array[2, int]   # 0 free, -1 reserved by the reader, > 0 a chunk
+                            # waiting for the loop to send it
+      head: int             # oldest slot: the loop drains from here and the
+                            # reader fills only the next free slot after it,
+                            # so chunks leave in the order they arrived
       eof: Atomic[bool]
       spin: Spin
 
@@ -309,10 +313,17 @@ else:
       var slot = -1
       while slot < 0:
         w.spin.acquire()
-        if w.lens[0] == 0:
-          slot = 0
-        elif w.lens[1] == 0:
-          slot = 1
+        # Fill only in FIFO order: the head slot when it is free, otherwise
+        # the one behind it. Filling them in any other order hands the loop
+        # (which drains the head first) two chunks swapped, which is how a
+        # 1 MiB paste arrived with two 4 KiB blocks out of order.
+        let head = w.head
+        if w.lens[head] == 0:
+          slot = head
+        elif w.lens[1 - head] == 0:
+          slot = 1 - head
+        if slot >= 0:
+          w.lens[slot] = -1  # reserved: skipped until it holds a chunk
         w.spin.release()
         if slot < 0:
           sleep(1)  # both slots full: the loop drains them
@@ -331,6 +342,9 @@ else:
           # selection, a key with no character) as a successful read of
           # zero bytes. The console is alive: pause briefly and read
           # again rather than mistaking it for EOF and detaching.
+          w.spin.acquire()
+          w.lens[slot] = 0  # release the reservation
+          w.spin.release()
           sleep(10)
           continue
         w.eof.store(true, moRelaxed)
@@ -754,13 +768,16 @@ else:
         if idx == 0:
           # stdin -> daemon, through the detach key. The reader thread
           # parked one or two chunks in the fixed slots; take them without
-          # holding the spinlock across the network write.
-          for slot in 0 .. 1:
+          # holding the spinlock across the network write. Always from the
+          # head slot: that is the oldest chunk, and the reader fills in the
+          # same order, so the stream stays in order.
+          while true:
             stdinWatch.spin.acquire()
+            let slot = stdinWatch.head
             let n = stdinWatch.lens[slot]
             stdinWatch.spin.release()
-            if n == 0:
-              continue
+            if n <= 0:
+              break  # nothing to take (free, or reserved mid-read)
             if not running:
               break  # send failed: the loop is already over
             # Ctrl-G (BEL) detaches; everything else reaches the program.
@@ -781,6 +798,7 @@ else:
                 toOpenArray(stdinWatch.bufs[slot], 0, n - 1))
             stdinWatch.spin.acquire()
             stdinWatch.lens[slot] = 0
+            stdinWatch.head = 1 - slot
             stdinWatch.spin.release()
           if stdinWatch.eof.load(moRelaxed):
             if not sendFailed:

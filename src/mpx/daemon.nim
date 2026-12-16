@@ -4,8 +4,7 @@ when defined(windows):
   import mpx/win
 else:
   import std/[posix, selectors]
-import mpx/[pty, protocol, log, config, session]
-import ttty/[terminal, grid]
+import mpx/[pty, protocol, log, config, session, model]
 
 const
   # Cap on a client's pending output. A client that cannot drain (dead
@@ -16,9 +15,9 @@ const
 when defined(windows):
   const
     # WaitForMultipleObjects cannot watch more than MAXIMUM_WAIT_OBJECTS
-    # (64) handles. The loop holds three fixed ones (stop, pty data,
-    # listener) plus one per client.
-    MaxClients = 56
+    # (64) handles. The loop holds four fixed ones (stop, pty data,
+    # listener, the program's process handle) plus one per client.
+    MaxClients = 60
     # Double-buffer cap for pty output. The reader parks chunks here for
     # the loop; when both are full the reader waits instead of dropping.
     PtyBufCap = 256 * 1024
@@ -74,7 +73,7 @@ type
     running: bool
     fresh: bool     # no snapshot served yet: the first attach rides session
                     # start and must not wipe the client's terminal
-    term: Terminal  # ttty side cache for attach snapshots
+    model: Model    # ttty side cache plus its scrollback, for attach snapshots
     when not defined(windows):
       sel: Selector[SocketHandle]
     else:
@@ -123,7 +122,7 @@ proc newSession*(name, cmd: string, args: openArray[string] = [],
   result.pty = openPty(cmd, args)
   result.running = true
   result.fresh = true
-  result.term = newTerminal(80, 24, 10000)  # larger scrollback
+  result.model = newModel(80, 24, 10000)  # larger scrollback
 
 proc clientIndex(session: Session, fd: SocketHandle): int =
   for i, c in session.clients:
@@ -232,13 +231,10 @@ proc broadcast(session: var Session, kind: MsgKind, payload: openArray[byte]) =
       session.dropClient(session.clients[i].fd)
 
 proc queueSnapshot(session: var Session, i: int) =
-  ## Full-model render: scrollback as text, then the live screen with
-  ## attributes. Ends by moving the terminal cursor to the cell the
-  ## session's program thinks it occupies: programs keep drawing with
-  ## relative cursor moves after the attach, and a cursor left at the
-  ## bottom row would smear that output across the screen.
-  let g = session.term.grid
-  var snap = g.renderAnsiFull()
+  ## Send a client the modelled session: history as text, the live screen
+  ## with attributes, and the cursor parked where the program left it.
+  let g = session.model.term.grid
+  var snap = session.model.renderSnapshot()
   if session.fresh:
     # The first snapshot of a session's life is the attach that rode its
     # start. No clear there: the terminal keeps its screen and whatever
@@ -250,17 +246,15 @@ proc queueSnapshot(session: var Session, i: int) =
     # rows, so the written screen anchors to the bottom whatever line
     # the replay began on, and the absolute cursor move below holds.
     session.fresh = false
-    if g.row == 0 and g.col == 0 and g.rows.allIt(it.len == 0):
+    if g.row == 0 and g.col == 0 and g.rows.allIt(it.len == 0) and
+        session.model.history.len == 0:
       return
     const clear = "\x1b[2J\x1b[H"
     let at = snap.find(clear)
     if at >= 0:
       snap = "\r\n" & snap[0 ..< at] & snap[at + clear.len ..^ 1]
   if snap.len > 0:
-    let first = max(0, g.rows.len - g.height)
-    let r = max(0, g.row - first)
-    var frame = snap & "\x1b[" & $(r + 1) & ";" & $(g.col + 1) & "H"
-    if not session.queueClient(i, mkOutput, frame.toOpenArrayByte(0, frame.len-1)):
+    if not session.queueClient(i, mkOutput, snap.toOpenArrayByte(0, snap.len-1)):
       session.dropClient(session.clients[i].fd)
 
 proc flushPty(session: var Session) =
@@ -310,7 +304,7 @@ proc handleClientMsg(session: var Session, i: int,
       let w = (payload[0].uint16 shl 8) or payload[1].uint16
       let h = (payload[2].uint16 shl 8) or payload[3].uint16
       session.pty.setSize(w, h)
-      session.term.grid.resize(w.int, h.int)
+      session.model.resize(w.int, h.int)
       # First frame to a fresh client renders at its geometry: resized
       # grid first, then the snapshot. Rendered before the resize, a
       # taller grid than the client pushes all content off the top of
@@ -476,6 +470,22 @@ when defined(windows):
     writeFile(path.changeFileExt("pid"), $getCurrentProcessId())
     Endpoint(listenFd: listenFd, tcpPort: port)
 
+  proc drainPty(session: var Session) =
+    ## Move one buffered pty chunk into the model and the clients.
+    session.pspin.acquire()
+    let taken = session.ptyActive
+    session.ptyActive = 1 - taken
+    let n = session.ptyLen[taken]
+    session.pspin.release()
+    if n > 0:
+      var chunk = newString(n)
+      copyMem(addr chunk[0], addr session.ptyBufs[taken][0], n)
+      session.model.feed(chunk)
+      session.broadcast(mkOutput, toOpenArray(session.ptyBufs[taken], 0, n - 1))
+      session.pspin.acquire()
+      session.ptyLen[taken] = 0
+      session.pspin.release()
+
   proc runDaemon*(sessionName, cmd: string, cfg: Config,
                   endpoint: Endpoint, session: Session) =
     var session = session  # params are immutable; the loop mutates this
@@ -518,9 +528,11 @@ when defined(windows):
       handles[0] = session.stopEv
       handles[1] = session.dataEv
       handles[2] = listenEv
+      # hProcess: signaled the moment the session program exits.
+      handles[3] = session.pty.hProcess
       for i, c in session.clients:
-        handles[3 + i] = c.ev
-      let count = (3 + session.clients.len).DWORD
+        handles[4 + i] = c.ev
+      let count = (4 + session.clients.len).DWORD
       let r = waitForMultipleObjects(count, cast[PWOHandleArray](addr handles[0]),
                                      0, INFINITE)
       let idx = r.int - WAIT_OBJECT_0.int
@@ -531,19 +543,7 @@ when defined(windows):
       elif idx == 1:
         # PTY output. Drain before the eof check: the reader's last chunk
         # and its eof report can coalesce into one wake.
-        session.pspin.acquire()
-        let taken = session.ptyActive
-        session.ptyActive = 1 - taken
-        let n = session.ptyLen[taken]
-        session.pspin.release()
-        if n > 0:
-          var chunk = newString(n)
-          copyMem(addr chunk[0], addr session.ptyBufs[taken][0], n)
-          session.term.write(chunk)
-          session.broadcast(mkOutput, toOpenArray(session.ptyBufs[taken], 0, n - 1))
-          session.pspin.acquire()
-          session.ptyLen[taken] = 0
-          session.pspin.release()
+        session.drainPty()
         if session.ptyEof.load(moAcquire):
           session.running = false
       elif idx == 2:
@@ -558,8 +558,20 @@ when defined(windows):
             # Every client arrives over TCP: held until it names the
             # session, exactly like the posix -l path.
             discard session.addClient(clientFd, false)
+      elif idx == 3:
+        # The session program exited. ConPTY keeps its output pipe open once
+        # its child is gone (conhost outlives it), so the reader will never
+        # report EOF: drain what the program left in the pipe and end the
+        # session, the way a posix daemon ends when its child closes the
+        # master. Without this a client that typed `exit` sat on a dead
+        # screen forever.
+        while waitForSingleObject(session.dataEv, 200) == WAIT_OBJECT_0:
+          session.drainPty()
+          if session.ptyEof.load(moAcquire):
+            break
+        session.running = false
       else:
-        let ci = idx - 3
+        let ci = idx - 4
         let fd = session.clients[ci].fd
         var ne: WSANETWORKEVENTS
         discard WSAEnumNetworkEvents(fd, session.clients[ci].ev, addr ne)
@@ -731,7 +743,7 @@ else:
             let n = session.pty.read(addr buf[0], buf.len)
             if n > 0:
               # Feed ttty side cache
-              session.term.write(cast[string](buf[0..<n]))
+              session.model.feed(cast[string](buf[0..<n]))
               session.broadcast(mkOutput, buf[0..<n])
             elif n == 0 or errno == EIO:
               # Child exited. Linux reports PTY EOF as EIO (-1), BSD as 0.

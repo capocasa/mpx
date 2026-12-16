@@ -178,6 +178,7 @@ const IdOld = "identold"   # dies hard mid-run, port gets re-claimed
 const IdNew = "identnew"   # the younger daemon that takes the freed port
 const TreeSession = "wintree"   # mpx kill must take the child tree down
 const JobSession = "winjob"     # taskkill must take it down via job close
+const ExitSession = "winexit"   # its program exits: the session ends itself
 
 proc pidAlive(pid: int): bool =
   ## The question `Get-Process -Id <pid>` answers: is there a process
@@ -252,7 +253,7 @@ proc startPidSession(session: string):
 # Sweep leftovers from a previous run; kill of a dead session is
 # expected to die (stale-file cleanup), the exit code is ignored
 for s in [Session, Shell, IdOld, IdNew, "winargs", Paste, ArgvSession,
-          TreeSession, JobSession, "winsync"]:
+          TreeSession, JobSession, "winsync", ExitSession]:
   discard runMpx(@["kill", s], secs = 15)
 
 # new cmd: daemon spawns detached, client attaches, `echo zkmark`
@@ -264,6 +265,23 @@ doAssert first.exitCode == 0,
 doAssert "zkmark" in first.output,
   "expected zkmark roundtripped through the pty: " & first.output
 echo "test: new cmd, live roundtrip, Ctrl-G detach verified"
+
+# A session whose program exits must end by itself: typing `exit` in the
+# session shell used to freeze the client on a dead screen, because ConPTY
+# keeps the daemon's output pipe open after the child exits and the client
+# never saw the session end. The daemon watches the program's process
+# handle now, drains the last of the pipe and ends the session: the client
+# reports it and the endpoint files are gone.
+let parted = runMpx(@["new", ExitSession, "cmd"],
+                    chunks = @["exit\r"], secs = 25)
+doAssert parted.exitCode != 0,
+  "a session whose program exited must end the client: " & parted.output
+doAssert "session ended: " & ExitSession in parted.output,
+  "client did not report the session ending: " & parted.output
+for ext in [".port", ".pid", ".lock"]:
+  doAssert not fileExists(mpxDir() / (ExitSession & ext)),
+    "program exit left " & ExitSession & ext & " behind"
+echo "test: program exit ends the session verified"
 
 # Reattach: the snapshot carries the previous output; stdin EOF with
 # no input ends the client
@@ -413,6 +431,18 @@ block:
   doAssert got.len == payload.len,
     "stalled-peer paste lost bytes: got " & $got.len & " of " &
     $payload.len & " client output: " & cOut
+  if got != payload:
+    # Where the two streams first part ways and what the client sent
+    # there: a reordered slot or a mangled frame shows up as a foreign
+    # fragment, a lost tail as a length mismatch (asserted above).
+    var at = 0
+    while at < min(got.len, payload.len) and got[at] == payload[at]:
+      inc at
+    let frag = got[at ..< min(got.len, at + 64)]
+    echo "first difference at byte ", at, " of ", payload.len,
+      "; got fragment found in payload at ", payload.find(frag)
+    echo "got: ", got[max(0, at - 20) ..< min(got.len, at + 44)].escape
+    echo "exp: ", payload[max(0, at - 20) ..< min(payload.len, at + 44)].escape
   doAssert got == payload,
     "stalled-peer paste arrived mangled or out of order"
   doAssert cCode == 0 and "session ended" notin cOut,

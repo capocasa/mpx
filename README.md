@@ -16,20 +16,27 @@ One-liner (Linux amd64/arm64, macOS universal):
 curl -fsSL https://mpx.capocasa.dev/install | sh
 ```
 
-Or from source:
+Windows (PowerShell), installs `mpx.exe` to `%LOCALAPPDATA%\mpx\bin` and
+puts it on your user `PATH`:
+
+```powershell
+irm https://mpx.capocasa.dev/install.ps1 | iex
+```
+
+`MPX_INSTALL_DIR` overrides the target directory on both scripts. Or from
+source:
 
 ```sh
 nimble install
 ```
 
-Both install the `mpx` binary. Windows uses neither: the curl one-liner
-is a posix shell. Take the `mpx-windows-amd64.zip` release zip (built by
-the `Windows amd64` GitHub Actions workflow and published on
-mpx.capocasa.dev), unzip it into any directory and add that directory to
-`PATH`. The zip holds `mpx.exe`, `VERSION` and this README, with no
-installer and nothing written outside the unzip directory. Building from
-source works too: `nimble install` with Nim 2.2.10 or later and mingw.
-See [Windows](#windows) for requirements.
+All three install the `mpx` binary. The Windows installer takes
+`mpx-windows-amd64.zip` (built by the `Windows amd64` GitHub Actions
+workflow and published on mpx.capocasa.dev, falling back to the newest
+GitHub release), which holds `mpx.exe`, `VERSION` and this README. Grab
+that zip by hand if you prefer: unzip it anywhere and add the directory to
+`PATH`. Building from source on Windows works too: `nimble install` with
+Nim 2.2.10 or later and mingw. See [Windows](#windows) for requirements.
 
 ## Local usage
 
@@ -110,10 +117,12 @@ suite, the example and the two-terminal sync all pass.
 Ctrl-Z stop/fg job control is POSIX-only. Windows has no SIGTSTP and no
 parent-shell job control to hand it to, so the client does not intercept
 Ctrl-Z: the 0x1a byte goes to the program as ordinary input, exactly as
-it would in a native console window. Detach with Ctrl-G, or kill the
-session from another terminal. A session whose program exits does not
-end by itself on Windows yet: ConPTY keeps the daemon's output pipe open,
-so kill the session to remove it.
+it would in a native console window. A session whose program exits ends
+by itself: the daemon watches the program's process handle, drains what
+is left in ConPTY's output pipe and ends the session, so `exit` in a
+session shell hands back the shell you started from and the endpoint
+files go away. Detach with Ctrl-G, or kill the session from another
+terminal.
 
 Under the hood the transport differs: no unix sockets, so each daemon
 listens on TCP and records the address it bound as `host:port` in
@@ -268,8 +277,8 @@ put real authentication in front if you need it.
   humans' problem to coordinate).
 - **Resize** from any client propagates to the PTY and to ttty; last one
   wins. Clients follow their local window with SIGWINCH while attached.
-- **Attach serves the full model**: the ttty side cache's scrollback (as
-  plain text) plus the live screen (with attributes), so a late joiner
+- **Attach serves the full model**: the rows that scrolled off the screen
+  (as plain text) plus the live screen (with attributes), so a late joiner
   starts with the session history in their own local scrollback.
 
 No terminal emulator is reimplemented. Ghostty keeps its scrollback, mouse,

@@ -8,7 +8,7 @@
 # expectations hold for .sock on POSIX and .port on Windows.
 
 import std/[unittest, os, strutils]
-import mpx/[protocol, session, log, config, cli, runtime]
+import mpx/[protocol, session, log, config, cli, runtime, model]
 import ttty/[terminal, grid]
 when defined(windows):
   from mpx/win import initWinsock, windowsBuild, conPtyAvailable,
@@ -680,3 +680,63 @@ test "grid resize":
   check term.grid.height == 10
   let snap = term.grid.renderAnsi(40, 10)
   check "hello" in snap
+
+suite "attach model":
+  test "screen-relative rows land on the visible screen after scrolling":
+    # Shell output past one screen, then a full repaint the way ConPTY
+    # sends one (ESC[H plus every screen row): the repaint belongs on the
+    # visible screen. Left in ttty's scrollback it scrolled the modelled
+    # screen away and an attach got stale rows plus a cursor in the wrong
+    # cell.
+    var m = newModel(80, 10, 1000)
+    for i in 1 .. 30:
+      m.feed("LINE" & $i & "\r\n")
+    m.feed("\x1b[2J\x1b[HROW1\r\nROW2\r\nROW3\r\nROW4\r\nROW5\r\n" &
+           "ROW6\r\nROW7\r\nROW8\r\nROW9\r\nROW10")
+    let g = m.term.grid
+    check g.rows.len == 10
+    check g.rowText(0) == "ROW1"
+    check g.rowText(9) == "ROW10"
+    check m.history.len > 0        # the scrolled-off rows are kept
+    check m.history[0] == "LINE1"
+    let snap = m.renderSnapshot()
+    check snap.startsWith("LINE1\r\n")  # history replays first, as text
+    check snap.endsWith("\x1b[10;6H")    # cursor on the last screen row
+
+  test "a resize repaint replaces the screen and keeps the scrollback":
+    var m = newModel(80, 10, 1000)
+    for i in 1 .. 12:
+      m.feed("LINE" & $i & "\r\n")
+    m.resize(80, 6)
+    # ConPTY's repaint after ResizePseudoConsole: cursor hidden, home, one
+    # ESC[K-terminated row per screen row, then the cursor placement.
+    var repaint = "\x1b[?25l\x1b[H"
+    for i in 1 .. 6:
+      repaint.add "R" & $i & "\x1b[K\r\n"
+    repaint.setLen(repaint.len - 2)  # the last row has no CRLF
+    repaint.add "\x1b[6;3H\x1b[?25h"
+    m.feed(repaint)
+    let g = m.term.grid
+    check g.rows.len == 6
+    check g.rowText(0) == "R1"
+    check g.rowText(5) == "R6"
+    check g.row == 5
+    check g.col == 2
+    check "LINE1" in m.history
+
+  test "escape sequences split across chunks are held, not printed":
+    var m = newModel(80, 4, 100)
+    m.feed("one\r\ntw")
+    m.feed("o\x1b[2")   # a cursor-position sequence cut in half
+    m.feed(";3HXY")
+    check m.term.grid.rowText(1) == "twXY"
+
+  test "alt-screen rows never become history":
+    var m = newModel(80, 4, 100)
+    m.feed("shell\r\n")
+    m.feed("\x1b[?1049h")
+    for i in 1 .. 10:
+      m.feed("ALT" & $i & "\r\n")
+    m.feed("\x1b[?1049l")
+    check m.history.len == 0
+    check m.term.grid.rowText(0) == "shell"
