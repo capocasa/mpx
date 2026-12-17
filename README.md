@@ -8,7 +8,7 @@ ConPTY, so read [Windows](#windows) for what that changes.
 > **Status: early alpha.** Expect breakage between versions: commands, flags
 > and behavior change without notice. Actively developed.
 
-https://github.com/user-attachments/assets/0c8ca212-a734-4635-b5c4-ac830a2eac2b
+![mpx demo: two terminals in sync](assets/mpx.webp)
 
 ## Install
 
